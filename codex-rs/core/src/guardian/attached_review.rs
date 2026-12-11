@@ -188,8 +188,11 @@ impl AttachedApproval {
             };
             usage_at_start = Some(runtime.token_usage_baseline().await);
             if model.has_prior_review_context() {
+                // FCC: the reminder check reads the VRS-assembled history; a failed assembly
+                // fails the review preparation instead of being dropped.
                 ensure_guardian_followup_reminder(runtime, config.deny_threshold_basis_points)
-                    .await;
+                    .await
+                    .map_err(GuardianReviewSessionOutcome::PromptBuildFailed)?;
             }
             prepare_verdict_session(
                 runtime,
