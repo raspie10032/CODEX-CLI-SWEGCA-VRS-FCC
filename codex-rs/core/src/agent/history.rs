@@ -17,19 +17,19 @@ use crate::context::MultiAgentRoleInstructions;
 use crate::context::MultiAgentUsageHint;
 use crate::context::world_state::IncrementalToolsUpdate;
 use crate::context::world_state::PersistentModeState;
-use crate::model_search::SearchOwner;
+use crate::rollout::truncation::unfinished_turn;
 use crate::session::multi_agents::resolve_usage_hints;
 use crate::tasks::InterruptedTurnHistoryMarker;
-use crate::thread_manager::ForkSnapshot;
 use crate::thread_manager::ThreadManagerState;
-use crate::thread_manager::fork_history_from_snapshot;
 use codex_context_fragments::set_annotated_content;
 use codex_context_fragments::to_annotated_content;
+use codex_features::Feature;
 use codex_history::CodexHarnessMetadata;
 use codex_history::InitialHistory;
 use codex_history::ResponseItemEnvelope;
 use codex_history::RolloutItem;
-use codex_prompts::ResolvedModelMessages;
+use codex_prompts::ResolvedMultiAgentMessages;
+use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
@@ -46,6 +46,137 @@ use codex_thread_store::LoadThreadHistoryParams;
 use codex_thread_store::ReadThreadParams;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
+
+fn sanitize_forked_rollout_item(
+    item: &mut RolloutItem,
+    version: MultiAgentVersion,
+    preserve_context_baselines: bool,
+    preserve_fork_prefix: bool,
+    history_mode: ThreadHistoryMode,
+    mut retain_response: impl FnMut(&mut ResponseItemEnvelope) -> bool,
+) -> bool {
+    if !((preserve_fork_prefix && matches!(item, RolloutItem::ResponseItem(_)))
+        || keep_forked_rollout_item(item, preserve_context_baselines))
+        || history_mode == ThreadHistoryMode::Paginated
+            && matches!(
+                item,
+                RolloutItem::EventMsg {
+                    event: EventMsg::ItemCompleted(_)
+                        | EventMsg::TokenCount(_)
+                        | EventMsg::ThreadGoalUpdated(_)
+                        | EventMsg::ThreadSettingsApplied(_),
+                    ..
+                }
+            )
+    {
+        return false;
+    }
+    let mut retain_envelope = |envelope: &mut ResponseItemEnvelope| {
+        let child_retention = envelope.child_retention();
+        if child_retention == Some(false) {
+            return false;
+        }
+        let explicitly_retained = child_retention == Some(true);
+        if preserve_fork_prefix
+            || explicitly_retained
+            || (version.uses_v2_runtime()
+                && matches!(&envelope.item, ResponseItem::Message { role, .. } if role == "user" || role == "assistant"))
+        {
+            envelope
+                .metadata
+                .get_or_insert_default()
+                .inherited_user_message = true;
+        }
+        if let Some(metadata) = &mut envelope.metadata
+            && (metadata.sender_user_messages.take().is_some()
+                || !matches!(&envelope.item, ResponseItem::Message { role, .. } if role == "user"))
+        {
+            metadata.user_input_order = None;
+        }
+        preserve_fork_prefix || explicitly_retained || retain_response(envelope)
+    };
+    match item {
+        RolloutItem::ResponseItem(envelope) => retain_envelope(envelope),
+        // VRS assemblies never contain rollout compaction records.
+        RolloutItem::Compacted(_) => false,
+        RolloutItem::WorldState(world_state)
+            if version.uses_v2_runtime() || preserve_fork_prefix =>
+        {
+            world_state.state.remove("multi_agent_usage_hint");
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Project an ancestor prefix as agent context without changing referenced source history.
+pub(crate) fn sanitize_agent_fork_prefix(
+    items: &mut Vec<RolloutItem>,
+    prefix_len: usize,
+    version: MultiAgentVersion,
+) -> usize {
+    let prefix_len = prefix_len.min(items.len());
+    let removed = items
+        .extract_if(..prefix_len, |item| {
+            !sanitize_forked_rollout_item(
+                item,
+                version,
+                /*preserve_context_baselines*/ true,
+                /*preserve_fork_prefix*/ true,
+                ThreadHistoryMode::Paginated,
+                |_| true,
+            )
+        })
+        .count();
+    prefix_len - removed
+}
+
+/// Project immutable ancestor ranges when reading a referenced agent fork.
+pub(crate) fn sanitize_referenced_agent_fork(
+    thread_id: ThreadId,
+    history: &mut Arc<Vec<RolloutItem>>,
+    version: MultiAgentVersion,
+) -> CodexResult<()> {
+    let Some(RolloutItem::SessionMeta(meta)) = history.first() else {
+        return Ok(());
+    };
+    let Some(history_base) = meta.meta.history_base else {
+        return Ok(());
+    };
+    if meta.meta.id != thread_id
+        || meta.meta.forked_from_id.is_none()
+        || meta.meta.subagent_history_start_ordinal.is_some()
+        || meta.meta.session_id == SessionId::from(thread_id)
+    {
+        return Ok(());
+    }
+    let boundary = history
+        .iter()
+        .position(|item| match item {
+            RolloutItem::EventMsg {
+                event: EventMsg::ThreadSettingsApplied(event),
+                ..
+            } => event.thread_id == Some(thread_id),
+            _ => false,
+        })
+        .or_else(|| {
+            // Revert can truncate before the child's startup event. If the
+            // physical base ends inside the logical parent prefix, all surviving
+            // context is inherited.
+            meta.meta
+                .forked_from_ordinal_exclusive
+                .filter(|cutoff| history_base.end_ordinal_exclusive <= *cutoff)
+                .map(|_| history.len())
+        })
+        .ok_or_else(|| {
+            CodexErr::InvalidRequest(
+                "referenced agent fork history is missing its child boundary".to_string(),
+            )
+        })?;
+    sanitize_agent_fork_prefix(Arc::make_mut(history), boundary, version);
+    Ok(())
+}
 
 impl LocalAgentRuntime {
     pub(crate) async fn retained_items_for_fresh_child(
@@ -79,9 +210,14 @@ fn retained_items_for_fresh_child(
         // Keep item metadata needed for retention and replay. Checkpoints belong to the child.
         item.metadata = Some(CodexHarnessMetadata {
             retain_across_windows: parent_metadata.retain_across_windows,
+            retain_in_children: parent_metadata.retain_in_children,
             retained_source: parent_metadata.retained_source,
             history_truncation_token_limit: parent_metadata.history_truncation_token_limit,
+            tool_audio_budget_applied: parent_metadata.tool_audio_budget_applied,
             image_replay_sources: parent_metadata.image_replay_sources,
+            file_audio_transcripts: parent_metadata.file_audio_transcripts,
+            inline_audio_transcripts: parent_metadata.inline_audio_transcripts,
+            omitted_tool_audio_transcripts: parent_metadata.omitted_tool_audio_transcripts,
             inherited_user_message: true,
             ..Default::default()
         });
@@ -93,17 +229,14 @@ fn restore_retention_metadata(target: &mut ResponseItemEnvelope, retained: &Resp
     let retained = retained.metadata.as_ref().cloned().unwrap_or_default();
     let target = target.metadata.get_or_insert_default();
     target.retain_across_windows = retained.retain_across_windows;
+    target.retain_in_children = retained.retain_in_children;
     target.retained_source = retained.retained_source;
     target.history_truncation_token_limit = retained.history_truncation_token_limit;
+    target.tool_audio_budget_applied = retained.tool_audio_budget_applied;
     target.image_replay_sources = retained.image_replay_sources;
-}
-
-fn clear_parent_search_provenance(item: &mut ResponseItemEnvelope) {
-    if let Some(metadata) = &mut item.metadata {
-        metadata.model_search_state = None;
-        metadata.mcp_attribution = None;
-        metadata.native_search_fallback_used = false;
-    }
+    target.file_audio_transcripts = retained.file_audio_transcripts;
+    target.inline_audio_transcripts = retained.inline_audio_transcripts;
+    target.omitted_tool_audio_transcripts = retained.omitted_tool_audio_transcripts;
 }
 
 /// Places retained parent facts missing from the VRS assembly before that assembly and restores
@@ -124,17 +257,12 @@ fn merge_retained_with_assembled(
                 restore_retention_metadata(item, retained);
             }
         }
-        clear_parent_search_provenance(item);
     }
 
     let mut merged = Vec::with_capacity(retained.len().saturating_add(assembled.len()));
     merged.extend(retained.iter().filter_map(|item| {
         let id = item.id()?.as_str();
-        (!assembled_ids.contains(id)).then(|| {
-            let mut item = item.clone();
-            clear_parent_search_provenance(&mut item);
-            item
-        })
+        (!assembled_ids.contains(id)).then(|| item.clone())
     }));
     merged.extend(assembled);
     merged
@@ -143,18 +271,14 @@ fn merge_retained_with_assembled(
 pub(crate) fn prepare_parent_items_for_fork(
     retained: &[ResponseItemEnvelope],
     assembled: Vec<ResponseItemEnvelope>,
-    parent_store: Option<&codex_extension_api::ExtensionData>,
+    _parent_store: Option<&codex_extension_api::ExtensionData>,
 ) -> Vec<ResponseItemEnvelope> {
-    let mut items = merge_retained_with_assembled(retained, assembled);
-    if let Some(parent_store) = parent_store {
-        SearchOwner::checkpoint(parent_store, &mut items);
-    }
-    items
+    merge_retained_with_assembled(retained, assembled)
 }
 
 fn keep_forked_rollout_item(item: &RolloutItem, preserve_context_baselines: bool) -> bool {
     match item {
-        RolloutItem::ResponseItem(envelope) if envelope.is_always_retained() => true,
+        RolloutItem::ResponseItem(envelope) if envelope.child_retention() == Some(true) => true,
         RolloutItem::ResponseItem(envelope) => match &envelope.item {
             ResponseItem::Message { role, phase, .. } => match role.as_str() {
                 "system" | "developer" | "user" => true,
@@ -195,9 +319,13 @@ fn keep_forked_rollout_item(item: &RolloutItem, preserve_context_baselines: bool
         // from the parent's durable baseline.
         RolloutItem::TurnContext(_) | RolloutItem::WorldState(_) => preserve_context_baselines,
         // Child threads inherit model context, not the parent's cumulative usage state.
-        RolloutItem::TokenUsageRecord(_) => false,
+        RolloutItem::TokenUsageRecord(_)
+        | RolloutItem::EventMsg {
+            event: EventMsg::RawResponseCompleted(_),
+            ..
+        } => false,
         RolloutItem::DynamicToolsUpdated { .. }
-        | RolloutItem::EventMsg(_)
+        | RolloutItem::EventMsg { .. }
         | RolloutItem::SessionMeta(_) => true,
     }
 }
@@ -310,6 +438,7 @@ pub(super) async fn load_agent_model_context(
 }
 
 /// Prepare copied history while leaving startup settings and timing with the caller.
+#[tracing::instrument(name = "agent.spawn.prepare_forked_history", skip_all)]
 pub(super) async fn prepare_forked_history(
     state: &ThreadManagerState,
     session_source: &SessionSource,
@@ -349,7 +478,7 @@ pub(super) async fn prepare_forked_history(
             .subagent_developer_instructions
             .as_ref(),
     ) {
-        (MultiAgentVersion::V2, override_instructions)
+        (MultiAgentVersion::V2 | MultiAgentVersion::V3, override_instructions)
             if override_instructions.is_some() || session_source.get_agent_role().is_some() =>
         {
             let parent_developer_instructions = if let Some(parent_thread) = &parent_thread {
@@ -371,9 +500,8 @@ pub(super) async fn prepare_forked_history(
                 parent_developer_instructions,
             )
         }
-        (MultiAgentVersion::Disabled | MultiAgentVersion::V1, _) | (MultiAgentVersion::V2, _) => {
-            (None, None)
-        }
+        (MultiAgentVersion::Disabled | MultiAgentVersion::V1, _)
+        | (MultiAgentVersion::V2 | MultiAgentVersion::V3, _) => (None, None),
     };
     let (parent_history_mode, parent_history) = if let Some(parent_thread) = &parent_thread {
         (
@@ -397,9 +525,14 @@ pub(super) async fn prepare_forked_history(
                 "parent thread {parent_thread_id} has no local rollout path for fork"
             ))
         })?;
+        // The history feeds the child, so it is assembled under the child's limit (V117-06b);
+        // spawned agents start with `allow_provider_model_fallback: false`.
+        let limit = state
+            .model_input_limit_for_config(config, /*allow_provider_model_fallback*/ false)
+            .await;
         (
             stored_thread.history_mode,
-            crate::session::vrs_input::vrs_history_for_path(&rollout_path)
+            crate::session::vrs_input::vrs_history_for_path_with_limit(&rollout_path, Some(limit))
                 .await
                 .map_err(crate::session::vrs_input::vrs_error_to_codex)?,
         )
@@ -431,61 +564,41 @@ pub(super) async fn prepare_forked_history(
     }
 
     let multi_agent_v2_usage_hint_texts_to_filter: Vec<String> = if multi_agent_version
-        == MultiAgentVersion::V2
+        .uses_v2_runtime()
         && let Some(parent_thread) = &parent_thread
     {
         let parent_config = parent_thread.session.get_config().await;
         let parent_usage_hints = resolve_usage_hints(
             &parent_config.multi_agent_v2,
-            ResolvedModelMessages::bundled().multi_agent(),
+            ResolvedMultiAgentMessages::for_roles(multi_agent_version, /*model*/ None),
             !parent_config.update_plan_enabled,
+            parent_thread
+                .session
+                .services
+                .local_agent_runtime
+                .subagent_limit_override(),
+            parent_config.features.enabled(Feature::ConfigTools),
         );
         [parent_usage_hints.root, parent_usage_hints.subagent]
             .into_iter()
             .flatten()
-            .map(|instructions| instructions.render().into_text().unwrap_or_default())
+            .map(|instructions| instructions.body().into_text().unwrap_or_default())
             .collect()
     } else {
         Vec::new()
     };
     let preserve_context_baselines = matches!(fork_mode, SpawnAgentForkMode::FullHistory);
     let mut replaced_parent_developer_instructions = false;
-    let preserve_fork_prefix = multi_agent_version == MultiAgentVersion::V2
+    let preserve_fork_prefix = multi_agent_version.uses_v2_runtime()
         && config.multi_agent_v2.preserve_fork_prefix
         && preserve_context_baselines;
-    if preserve_fork_prefix {
-        let InitialHistory::Forked(items) = fork_history_from_snapshot(
-            ForkSnapshot::Interrupted,
-            InitialHistory::Forked(forked_rollout_items),
+    if preserve_fork_prefix && let Some(turn) = unfinished_turn(&forked_rollout_items) {
+        turn.close(
+            &mut forked_rollout_items,
             InterruptedTurnHistoryMarker::Disabled,
-        ) else {
-            unreachable!("a forked snapshot remains forked");
-        };
-        forked_rollout_items = items;
+        );
     }
     let retain_forked_item = |envelope: &mut ResponseItemEnvelope, replaced: &mut bool| {
-        let explicitly_retained = envelope.is_always_retained();
-        if explicitly_retained
-            || (multi_agent_version == MultiAgentVersion::V2
-                && (preserve_fork_prefix
-                    || matches!(&envelope.item, ResponseItem::Message { role, .. } if role == "user" || role == "assistant")))
-        {
-            // Resume must not recapture copied parent messages as local authorization.
-            envelope
-                .metadata
-                .get_or_insert_default()
-                .inherited_user_message = true;
-        }
-        if let Some(metadata) = &mut envelope.metadata
-            && (metadata.sender_user_messages.take().is_some()
-                || !matches!(&envelope.item, ResponseItem::Message { role, .. } if role == "user"))
-        {
-            // Assistant and tool positions belong to the parent counter, not the child.
-            metadata.user_input_order = None;
-        }
-        if preserve_fork_prefix || explicitly_retained {
-            return true;
-        }
         let response_item = &mut envelope.item;
         // Tool declarations and their comparison baseline must survive or be rebuilt together.
         if matches!(response_item, ResponseItem::AdditionalTools { .. }) {
@@ -550,46 +663,14 @@ pub(super) async fn prepare_forked_history(
         true
     };
     forked_rollout_items.retain_mut(|item| {
-        let keep = (preserve_fork_prefix && matches!(item, RolloutItem::ResponseItem(_)))
-            || keep_forked_rollout_item(item, preserve_context_baselines);
-        if !keep
-            || destination_history_mode == Some(ThreadHistoryMode::Paginated)
-                && matches!(
-                    &*item,
-                    RolloutItem::EventMsg(
-                        EventMsg::ItemCompleted(_)
-                            | EventMsg::TokenCount(_)
-                            | EventMsg::ThreadGoalUpdated(_)
-                            | EventMsg::ThreadSettingsApplied(_),
-                    )
-                )
-        {
-            return false;
-        }
-
-        match item {
-            RolloutItem::ResponseItem(response_item) => {
-                retain_forked_item(response_item, &mut replaced_parent_developer_instructions)
-            }
-            // VRS assemblies never contain rollout compaction records.
-            RolloutItem::Compacted(_) => false,
-            RolloutItem::WorldState(world_state) => {
-                if multi_agent_version == MultiAgentVersion::V2 {
-                    world_state.state.remove("multi_agent_usage_hint");
-                }
-                true
-            }
-            RolloutItem::RealtimeItem(_) => false,
-            RolloutItem::DynamicToolsUpdated { .. }
-            | RolloutItem::EventMsg(_)
-            | RolloutItem::SessionMeta(_)
-            | RolloutItem::TurnContext(_)
-            | RolloutItem::InterAgentCommunication(_)
-            | RolloutItem::InterAgentCommunicationMetadata { .. } => true,
-            RolloutItem::RetainedContext(_)
-            | RolloutItem::TokenUsageRecord(_)
-            | RolloutItem::SecurityRiskScore(_) => false,
-        }
+        sanitize_forked_rollout_item(
+            item,
+            multi_agent_version,
+            preserve_context_baselines,
+            preserve_fork_prefix,
+            parent_history_mode,
+            |response| retain_forked_item(response, &mut replaced_parent_developer_instructions),
+        )
     });
     if preserve_fork_prefix {
         forked_rollout_items.push(RolloutItem::ResponseItem(
@@ -618,7 +699,7 @@ pub(super) async fn prepare_forked_history(
         forked_rollout_items.push(RolloutItem::ResponseItem(developer_message.into()));
     }
     if preserve_context_baselines
-        && multi_agent_version == MultiAgentVersion::V2
+        && multi_agent_version.uses_v2_runtime()
         && let Some(subagent_usage_hint) = options
             .multi_agent_v2_usage_hints
             .as_ref()
@@ -626,8 +707,16 @@ pub(super) async fn prepare_forked_history(
             .unwrap_or_else(|| {
                 resolve_usage_hints(
                     &config.multi_agent_v2,
-                    ResolvedModelMessages::bundled().multi_agent(),
+                    ResolvedMultiAgentMessages::for_roles(multi_agent_version, /*model*/ None),
                     !config.update_plan_enabled,
+                    parent_thread.as_ref().and_then(|parent| {
+                        parent
+                            .session
+                            .services
+                            .local_agent_runtime
+                            .subagent_limit_override()
+                    }),
+                    config.features.enabled(Feature::ConfigTools),
                 )
                 .subagent
             })
@@ -646,21 +735,16 @@ pub(super) async fn prepare_forked_history(
 #[cfg(test)]
 mod tests {
     use super::merge_retained_with_assembled;
-    use crate::model_search::SearchOwner;
     use codex_history::CodexHarnessMetadata;
     use codex_history::ImageReplaySource;
-    use codex_history::InitialHistory;
-    use codex_history::ModelSearchState;
     use codex_history::ResponseItemEnvelope;
     use codex_history::RetainedSource;
     use codex_history::RetainedSourceId;
     use codex_history::RetainedSourceRole;
-    use codex_history::RolloutItem;
     use codex_protocol::ResponseItemId;
     use codex_protocol::models::ContentItem;
     use codex_protocol::models::ImageDetail;
     use codex_protocol::models::ResponseItem;
-    use codex_protocol::openai_models::WebSearchProvider;
     use std::sync::Arc;
 
     fn user_item(id: &str, text: &str, retained: bool) -> ResponseItemEnvelope {
@@ -699,8 +783,6 @@ mod tests {
             }),
             retain_across_windows: retained.then_some(true),
             history_truncation_token_limit: retained.then_some(123),
-            model_search_state: Some(ModelSearchState::Standalone),
-            native_search_fallback_used: true,
             ..Default::default()
         });
         item
@@ -740,15 +822,6 @@ mod tests {
             Some("r2")
         );
         assert_eq!(r2_metadata.image_replay_sources.len(), 1);
-        assert!(
-            merged
-                .iter()
-                .all(|item| item.metadata.as_ref().is_none_or(|metadata| metadata
-                    .model_search_state
-                    .is_none()
-                    && metadata.mcp_attribution.is_none()
-                    && !metadata.native_search_fallback_used))
-        );
     }
 
     #[test]
@@ -774,8 +847,6 @@ mod tests {
                 && metadata.retained_source.is_some()
                 && metadata.image_replay_sources.len() == 1
                 && metadata.user_input_order.is_none()
-                && metadata.model_search_state.is_none()
-                && !metadata.native_search_fallback_used
         }));
     }
 
@@ -786,10 +857,7 @@ mod tests {
             user_item("r2", "second retained", true),
         ];
         let assembled = vec![user_item("f1", "assembled", false)];
-        let store = codex_extension_api::ExtensionData::new("live-retained-fork".to_owned());
-        assert!(SearchOwner::admit(&store, WebSearchProvider::Standalone));
-
-        let live = super::prepare_parent_items_for_fork(&retained, assembled.clone(), Some(&store));
+        let live = super::prepare_parent_items_for_fork(&retained, assembled.clone(), None);
         let stored = super::prepare_parent_items_for_fork(&retained, assembled, None);
         let ids = |items: &[ResponseItemEnvelope]| {
             items
@@ -800,36 +868,5 @@ mod tests {
 
         assert_eq!(ids(&live), vec!["r1", "r2", "f1"]);
         assert_eq!(ids(&stored), ids(&live));
-        assert!(live.iter().all(|item| {
-            let metadata = item.metadata.as_ref().unwrap();
-            metadata.model_search_state == Some(ModelSearchState::Standalone)
-                && metadata.native_search_fallback_used
-        }));
-        assert!(stored.iter().all(|item| {
-            let metadata = item.metadata.as_ref().unwrap();
-            metadata.model_search_state.is_none()
-                && metadata.mcp_attribution.is_none()
-                && !metadata.native_search_fallback_used
-        }));
-
-        let stored_store =
-            codex_extension_api::ExtensionData::new("stored-retained-fork".to_owned());
-        SearchOwner::restore(
-            &stored_store,
-            &InitialHistory::Forked(
-                stored
-                    .iter()
-                    .cloned()
-                    .map(RolloutItem::ResponseItem)
-                    .collect(),
-            ),
-        );
-        let mut restored = stored;
-        SearchOwner::checkpoint(&stored_store, &mut restored);
-        assert!(restored.iter().all(|item| {
-            item.metadata.as_ref().is_some_and(|metadata| {
-                metadata.model_search_state == Some(ModelSearchState::SearchMcp)
-            })
-        }));
     }
 }

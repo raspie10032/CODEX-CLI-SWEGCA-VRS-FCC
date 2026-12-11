@@ -14,7 +14,7 @@ use codex_protocol::protocol::SessionSource as CoreSessionSource;
 use codex_protocol::protocol::SubAgentSource as CoreSubAgentSource;
 use codex_protocol::protocol::ThreadHistoryMode as CoreThreadHistoryMode;
 use codex_protocol::protocol::ThreadSource as CoreThreadSource;
-use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::LegacyAppPathString;
 #[cfg(test)]
 use schemars::r#gen::SchemaGenerator;
 #[cfg(test)]
@@ -205,7 +205,7 @@ pub struct ThreadSectionAppearance {
 pub struct Thread {
     /// Identifier for this thread. Codex-generated thread IDs are UUIDv7.
     pub id: String,
-    /// Current environments for a loaded thread, in priority order, primary first.
+    /// Current environments for a loaded thread. Only a sole selection is the default.
     /// `null` means the thread is not loaded or the server does not expose its selection.
     /// An empty list means no environments are selected. This does not report connection status.
     #[experimental("thread.environments")]
@@ -265,7 +265,10 @@ pub struct Thread {
     /// [UNSTABLE] Path to the thread on disk.
     pub path: Option<PathBuf>,
     /// Working directory captured for the thread.
-    pub cwd: AbsolutePathBuf,
+    // Preserve the published SDK type for this server-native absolute path.
+    #[schemars(with = "codex_utils_absolute_path::AbsolutePathBuf")]
+    #[ts(as = "codex_utils_absolute_path::AbsolutePathBuf")]
+    pub cwd: LegacyAppPathString,
     /// Version of the CLI that created the thread.
     pub cli_version: String,
     /// Originator recorded when the thread was created, independent of its current client or executor.
@@ -332,7 +335,7 @@ struct ThreadCompatibility {
     recency_at: Option<i64>,
     status: ThreadStatus,
     path: Option<PathBuf>,
-    cwd: AbsolutePathBuf,
+    cwd: LegacyAppPathString,
     cli_version: String,
     originator: Option<String>,
     source: SessionSource,
@@ -398,6 +401,8 @@ impl<'de> Deserialize<'de> for Thread {
 pub struct Turn {
     /// Identifier for this turn. Codex-generated turn IDs are UUIDv7.
     pub id: String,
+    /// Opaque identifier supplied by the caller when starting this turn, if any.
+    pub client_turn_id: Option<String>,
     /// ID of the first turn in the chain of work that led to this turn.
     /// Pass this as `rootTurnId` when starting work on behalf of this turn.
     /// May be null in older history or a `review/start` response.

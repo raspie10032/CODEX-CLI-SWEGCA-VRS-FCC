@@ -1,4 +1,5 @@
 //! Shared retry and transport fallback decisions for Responses requests.
+//! Required compaction shares sampling's retry policy. Optional post-turn work stays bounded.
 //! Content-filter guidance is recorded for sampling requests before retry decisions.
 //! Server advice controls timing without extending configured retry limits.
 
@@ -14,9 +15,11 @@ use codex_client::RetryOperation;
 use codex_features::Feature;
 use codex_http_client::RetryAfter;
 use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrKind;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::WarningEvent;
+use http::StatusCode;
 use tokio::time::Instant;
 use tracing::warn;
 
@@ -37,6 +40,7 @@ pub(crate) fn is_terminal_sampling_outcome(error: &CodexErr) -> bool {
         CodexErrorDetails::ResponseIncomplete(_)
             | CodexErrorDetails::UsageAccountingFailed(_)
             | CodexErrorDetails::SessionBudgetExceeded
+            | CodexErrorDetails::APISpendLimitExceeded(_)
             | CodexErrorDetails::InferenceHookDenied { .. }
     )
 }
@@ -69,7 +73,6 @@ pub(crate) struct ExhaustedResponseRetry {
 #[tracing::instrument(level = "trace", skip_all, fields(request = ?request))]
 pub(crate) async fn handle_response_stream_error(
     retry_state: &mut ResponsesStreamRetryState,
-    max_retries: u64,
     err: CodexErr,
     client_session: &mut ModelClientSession,
     sess: &Session,
@@ -93,6 +96,17 @@ pub(crate) async fn handle_response_stream_error(
         )
         .await;
     }
+    // 429 와 같은 rate-limit/overloaded 응답은 기다렸다 재시도하지 않고 바로 오류로 끝낸다.
+    if is_server_delay_error(&err) {
+        warn!(
+            turn_id = %turn_context.sub_id,
+            error = %err,
+            "server rate-limited or overloaded; ending turn without retry"
+        );
+        return Err(CodexErr::Fatal(format!(
+            "서버 응답 지연: {err} (재시도하지 않고 턴을 끝냅니다)"
+        )));
+    }
     let operation = RetryOperation::Sampling;
     let retry_count = retry_state.retries.saturating_add(1);
     let Some(delay) = err.retry_delay(retry_count) else {
@@ -104,7 +118,6 @@ pub(crate) async fn handle_response_stream_error(
         .config
         .features
         .enabled(Feature::UnboundedConnectionRetries)
-        && matches!(request, ResponsesStreamRequest::Sampling)
         && matches!(err.details(), CodexErrorDetails::ConnectionFailed(_))
         && !turn_context.session_source.is_internal()
         && !turn_context.provider.info().is_amazon_bedrock()
@@ -127,12 +140,10 @@ pub(crate) async fn handle_response_stream_error(
         return Ok(());
     }
 
+    let max_retries = turn_context.provider.info().stream_max_retries();
     let requires_http_fallback = err.requires_http_fallback();
     let switched = (requires_http_fallback || retry_state.retries >= max_retries)
-        && client_session.try_switch_fallback_transport(
-            &turn_context.session_telemetry,
-            turn_context.model_info(),
-        );
+        && client_session.try_switch_fallback_transport(&turn_context.session_telemetry, &err);
     if switched {
         // Changing transport must not bypass the server's retry deadline.
         if let Some(retry_after) = retry_after {
@@ -156,14 +167,10 @@ pub(crate) async fn handle_response_stream_error(
         retry_state.retries = retry_count;
         log_retry(request, turn_context, &err, retry_count, max_retries, delay);
 
-        // In release builds, hide the first websocket retry notification to reduce noisy
-        // transient reconnect messages. In debug builds, keep full visibility for diagnosis.
-        let report_error = retry_count > 1
-            || cfg!(debug_assertions)
-            || !sess.services.model_client.responses_websocket_enabled();
-        if report_error {
-            // Surface retry information to any UI/front-end so the user understands what is
-            // happening instead of staring at a seemingly frozen screen.
+        // Keep quick reconnects quiet. 429/overloaded never reach here (ended above).
+        let first_websocket_retry =
+            retry_count == 1 && sess.services.model_client.responses_websocket_enabled();
+        if !first_websocket_retry || cfg!(debug_assertions) {
             sess.notify_stream_error(
                 turn_context,
                 format!("Reconnecting... {retry_count}/{max_retries}"),
@@ -189,6 +196,22 @@ pub(crate) async fn handle_response_stream_error(
     Err(err)
 }
 
+/// HTTP 429 이거나 같은 rate-limit/overloaded 로 분류되는 응답인가.
+/// 사용량 한도(UsageLimitReached 등)는 원래 재시도하지 않으므로 여기에 넣지 않는다.
+pub(crate) fn is_server_delay_error(err: &CodexErr) -> bool {
+    // FlexUnavailable 은 429 상태를 갖지만 호출자가 따로 다룬다.
+    if matches!(err.details(), CodexErrorDetails::FlexUnavailable) {
+        return false;
+    }
+    err.http_status_code_value() == Some(StatusCode::TOO_MANY_REQUESTS.as_u16())
+        || matches!(
+            err.details(),
+            CodexErrorDetails::ServerOverloaded
+                | CodexErrorDetails::PolicyCapacityUnavailable
+                | CodexErrorDetails::RateLimitExceeded(_)
+        )
+}
+
 fn log_retry(
     request: ResponsesStreamRequest,
     turn_context: &TurnContext,
@@ -197,13 +220,16 @@ fn log_retry(
     max_retries: u64,
     delay: Duration,
 ) {
-    let ResponsesStreamRequest::Sampling = request;
+    let error_kind: &'static str = CodexErrKind::from(err).into();
     warn!(
         turn_id = %turn_context.sub_id,
+        ?request,
         retries,
         max_retries,
-        sampling_error = %err,
-        "stream disconnected - retrying sampling request ({retries}/{max_retries} in {delay:?})...",
+        ?delay,
+        error_kind,
+        http_status_code = err.http_status_code_value(),
+        "retrying response stream"
     );
 }
 

@@ -103,6 +103,7 @@ async fn strict_tool_collisions_fail_the_turn_before_sampling(
                             "properties": {},
                             "additionalProperties": false,
                         }),
+                        output_schema: None,
                         defer_loading: false,
                     },
                 )],
@@ -118,6 +119,7 @@ async fn strict_tool_collisions_fail_the_turn_before_sampling(
                 "properties": {},
                 "additionalProperties": false,
             }),
+            output_schema: None,
             defer_loading: false,
         })]
     };
@@ -171,11 +173,10 @@ async fn strict_tool_collisions_fail_the_turn_before_sampling(
         })
         .await?;
     let attribution = history.items.iter().find_map(|item| match item {
-        codex_history::RolloutItem::EventMsg(EventMsg::TurnStarted(event))
-            if event.turn_id == completed.turn_id =>
-        {
-            event.root_turn_id.as_deref()
-        }
+        codex_history::RolloutItem::EventMsg {
+            event: EventMsg::TurnStarted(event),
+            ..
+        } if event.turn_id == completed.turn_id => event.root_turn_id.as_deref(),
         _ => None,
     });
     assert_eq!(attribution, Some("root-turn"));

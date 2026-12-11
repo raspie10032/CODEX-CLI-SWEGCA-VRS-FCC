@@ -256,6 +256,7 @@ fn permission_profile_toml_from_file_system_policy(
         insert_filesystem_permission_toml(&mut filesystem.entries, entry);
     }
     PermissionProfileToml {
+        credentials: None,
         description: None,
         extends: None,
         workspace_roots: None,
@@ -325,6 +326,9 @@ fn insert_special_filesystem_permission_toml(
                 ":slash_tmp".to_string(),
                 FilesystemPermissionToml::Access(access),
             );
+        }
+        FileSystemSpecialPath::InheritedMetadata { .. } => {
+            unreachable!("built-in static permissions have no resume boundaries")
         }
         FileSystemSpecialPath::Unknown { path, subpath } => {
             if let Some(subpath) = subpath {

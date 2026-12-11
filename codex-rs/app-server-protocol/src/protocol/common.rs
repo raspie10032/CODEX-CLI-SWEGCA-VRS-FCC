@@ -18,6 +18,9 @@ use serde::Deserialize;
 use serde::Serialize;
 use strum_macros::Display;
 
+/// The message board's `clientInfo.name` during app-server initialization.
+pub const MESSAGE_BOARD_CLIENT_NAME: &str = "codex_message_board";
+
 /// Authentication mode for OpenAI-backed providers.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Display, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
@@ -339,6 +342,7 @@ macro_rules! client_request_definitions {
         #[allow(clippy::large_enum_variant)]
         pub enum ClientResponsePayload {
             $( $variant($response), )*
+            FsReadFileBytes(v2::FsReadFileBytes),
             InterruptConversation(v1::InterruptConversationResponse),
         }
 
@@ -353,6 +357,10 @@ macro_rules! client_request_definitions {
                             })
                         }
                     )*
+                    Self::FsReadFileBytes(file) => Some(ClientResponse::FsReadFile {
+                        request_id,
+                        response: file.into(),
+                    }),
                     Self::InterruptConversation(_) => None,
                 }
             }
@@ -610,6 +618,7 @@ client_request_definitions! {
     },
     ThreadDelete => "thread/delete" {
         params: v2::ThreadDeleteParams,
+        inspect_params: true,
         serialization: thread_id(params.thread_id),
         response: v2::ThreadDeleteResponse,
     },
@@ -729,6 +738,13 @@ client_request_definitions! {
         params: v2::ThreadSectionMoveParams,
         serialization: thread_id(params.thread_id),
         response: v2::ThreadSectionMoveResponse,
+    },
+    #[experimental("thread/environment/attach")]
+    /// Add a prepared environment to a thread with an active turn (stdio host only).
+    ThreadEnvironmentAttach => "thread/environment/attach" {
+        params: v2::ThreadEnvironmentAttachParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ThreadEnvironmentAttachResponse,
     },
     #[experimental("thread/settings/update")]
     ThreadSettingsUpdate => "thread/settings/update" {
@@ -937,6 +953,12 @@ client_request_definitions! {
         serialization: None,
         response: v2::ThreadTurnsListResponse,
     },
+    #[experimental("thread/metadata/list")]
+    ThreadMetadataList => "thread/metadata/list" {
+        params: v2::ThreadMetadataListParams,
+        serialization: None,
+        response: v2::ThreadMetadataListResponse,
+    },
     ThreadItemsList => "thread/items/list" {
         params: v2::ThreadItemsListParams,
         inspect_params: true,
@@ -952,7 +974,7 @@ client_request_definitions! {
         response: v2::ThreadItemsReadResponse,
     },
     #[experimental("thread/guardianReview")]
-    /// Review the idle thread's final injected exec_command without executing it.
+    /// Assess a supplied tool call against an idle thread's history without executing it.
     ThreadGuardianReview => "thread/guardianReview" {
         params: v2::ThreadGuardianReviewParams,
         serialization: thread_id(params.thread_id),
@@ -1087,6 +1109,12 @@ client_request_definitions! {
         params: v2::FsCreateDirectoryParams,
         serialization: None,
         response: v2::FsCreateDirectoryResponse,
+    },
+    #[experimental("fs/createUniqueDirectory")]
+    FsCreateUniqueDirectory => "fs/createUniqueDirectory" {
+        params: v2::FsCreateUniqueDirectoryParams,
+        serialization: None,
+        response: v2::FsCreateUniqueDirectoryResponse,
     },
     FsGetMetadata => "fs/getMetadata" {
         params: v2::FsGetMetadataParams,
@@ -1485,6 +1513,19 @@ client_request_definitions! {
         params: #[ts(optional, as = "Option<GetAccountTokenUsageParamsTypeScript>", inline)] #[serde(default, skip_serializing_if = "Option::is_none")] v2::NullableGetAccountTokenUsageParams,
         serialization: None,
         response: v2::GetAccountTokenUsageResponse,
+    },
+
+    #[experimental("account/voiceSettings/read")]
+    AccountVoiceSettingsRead => "account/voiceSettings/read" {
+        params: #[ts(optional, as = "Option<v2::AccountVoiceSettingsReadParams>")] #[serde(default, skip_serializing_if = "Option::is_none")] v2::NullableAccountVoiceSettingsReadParams,
+        serialization: None,
+        response: v2::AccountVoiceSettingsReadResponse,
+    },
+    #[experimental("account/voiceSettings/write")]
+    AccountVoiceSettingsWrite => "account/voiceSettings/write" {
+        params: v2::AccountVoiceSettingsWriteParams,
+        serialization: global("account-auth"),
+        response: v2::AccountVoiceSettingsWriteResponse,
     },
 
     GetWorkspaceMessages => "account/workspaceMessages/read" {
@@ -1964,7 +2005,7 @@ server_request_definitions! {
     /// Execute a dynamic tool call on the client.
     DynamicToolCall => "item/tool/call" {
         params: v2::DynamicToolCallParams,
-        response: v2::DynamicToolCallResponse,
+        response: v2::DynamicToolCallResult,
     },
 
     ChatgptAuthTokensRefresh => "account/chatgptAuthTokens/refresh" {
@@ -2108,6 +2149,8 @@ server_notification_definitions! {
     #[experimental("thread/settings/updated")]
     ThreadSettingsUpdated => "thread/settings/updated" (v2::ThreadSettingsUpdatedNotification),
     ThreadTokenUsageUpdated => "thread/tokenUsage/updated" (v2::ThreadTokenUsageUpdatedNotification),
+    #[experimental("thread/sample/textDelta")]
+    ThreadSampleTextDelta => "thread/sample/textDelta" (v2::ThreadSampleTextDeltaNotification),
     TurnStarted => "turn/started" (v2::TurnStartedNotification),
     HookStarted => "hook/started" (v2::HookStartedNotification),
     TurnCompleted => "turn/completed" (v2::TurnCompletedNotification),
@@ -2244,7 +2287,6 @@ mod tests {
     use codex_protocol::protocol::ConversationTextRole;
     use codex_protocol::protocol::RealtimeConversationVersion;
     use codex_protocol::protocol::RealtimeOutputModality;
-    use codex_protocol::protocol::RealtimeVoice;
     use codex_utils_absolute_path::AbsolutePathBuf;
     use codex_utils_absolute_path::test_support::PathBufExt;
     use codex_utils_absolute_path::test_support::test_path_buf;
@@ -3379,7 +3421,7 @@ mod tests {
                     recency_at: Some(3),
                     status: v2::ThreadStatus::Idle,
                     path: None,
-                    cwd: cwd.clone(),
+                    cwd: cwd.clone().into(),
                     cli_version: "0.0.0".to_string(),
                     source: v2::SessionSource::Exec,
                     can_accept_direct_input: None,
@@ -3395,7 +3437,7 @@ mod tests {
                 model: "gpt-5".to_string(),
                 model_provider: "openai".to_string(),
                 service_tier: None,
-                cwd,
+                cwd: cwd.into(),
                 runtime_workspace_roots: Vec::new(),
                 instruction_sources: vec![
                     codex_utils_path_uri::LegacyAppPathString::from_abs_path(&absolute_path(
@@ -3523,11 +3565,13 @@ mod tests {
                 v2::LoginAccountParams::AmazonBedrock {
                     api_key: "secret".to_string(),
                     region: "us-west-2".to_string(),
+                    provider_id: None,
                 },
                 json!({
                     "type": "amazonBedrock",
                     "apiKey": "secret",
-                    "region": "us-west-2"
+                    "region": "us-west-2",
+                    "providerId": null
                 }),
             ),
             (
@@ -3536,13 +3580,15 @@ mod tests {
                     secret_access_key: "secret-access-key".to_string(),
                     session_token: Some("session-token".to_string()),
                     region: "us-west-2".to_string(),
+                    provider_id: Some(v2::BedrockProviderId::AmazonBedrockRuntime),
                 },
                 json!({
                     "type": "amazonBedrockAccessKeys",
                     "accessKeyId": "access-key-id",
                     "secretAccessKey": "secret-access-key",
                     "sessionToken": "session-token",
-                    "region": "us-west-2"
+                    "region": "us-west-2",
+                    "providerId": "amazon-bedrock-runtime"
                 }),
             ),
         ] {
@@ -4212,7 +4258,6 @@ mod tests {
                 voice_session_id: Some("voice_789".to_string()),
                 transport: None,
                 version: Some(RealtimeConversationVersion::V3),
-                voice: Some(RealtimeVoice::Marin),
             },
         };
         assert_eq!(
@@ -4251,8 +4296,7 @@ mod tests {
                     "realtimeSessionId": "sess_456",
                     "voiceSessionId": "voice_789",
                     "transport": null,
-                    "version": "v3",
-                    "voice": "marin"
+                    "version": "v3"
                 }
             }),
             serde_json::to_value(&request)?,
@@ -4285,7 +4329,6 @@ mod tests {
                 voice_session_id: None,
                 transport: None,
                 version: None,
-                voice: None,
             },
         };
         assert_eq!(
@@ -4310,8 +4353,7 @@ mod tests {
                     "realtimeSessionId": null,
                     "voiceSessionId": null,
                     "transport": null,
-                    "version": null,
-                    "voice": null
+                    "version": null
                 }
             }),
             serde_json::to_value(&default_prompt_request)?,
@@ -4340,7 +4382,6 @@ mod tests {
                 voice_session_id: None,
                 transport: None,
                 version: None,
-                voice: None,
             },
         };
         assert_eq!(
@@ -4366,8 +4407,7 @@ mod tests {
                     "realtimeSessionId": null,
                     "voiceSessionId": null,
                     "transport": null,
-                    "version": null,
-                    "voice": null
+                    "version": null
                 }
             }),
             serde_json::to_value(&null_prompt_request)?,
@@ -4382,8 +4422,7 @@ mod tests {
                 "codexResponseHandoffPrefix": "",
                 "outputModality": "audio",
                 "realtimeSessionId": null,
-                "transport": null,
-                "voice": null
+                "transport": null
             }
         });
         assert_eq!(
@@ -4399,8 +4438,7 @@ mod tests {
                 "outputModality": "audio",
                 "prompt": null,
                 "realtimeSessionId": null,
-                "transport": null,
-                "voice": null
+                "transport": null
             }
         });
         assert_eq!(
@@ -4642,7 +4680,7 @@ mod tests {
                 thread_settings: v2::ThreadSettings {
                     disabled_plugin_ids: Vec::new(),
                     environments: Some(Vec::new()),
-                    cwd: absolute_path("/tmp/repo"),
+                    cwd: absolute_path("/tmp/repo").into(),
                     approval_policy: v2::AskForApproval::Never,
                     approvals_reviewer: v2::ApprovalsReviewer::User,
                     sandbox_policy: v2::SandboxPolicy::DangerFullAccess,

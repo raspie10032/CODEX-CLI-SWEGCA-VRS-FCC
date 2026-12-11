@@ -1,4 +1,5 @@
 use super::LocalThreadStore;
+use super::helpers::move_rollout;
 use super::helpers::owned_rollout_paths_from_index;
 use super::helpers::restore_rollout_moves;
 use super::helpers::rollout_path_is_archived;
@@ -152,7 +153,7 @@ async fn unarchive_thread_with_index(
     })?;
 
     for (index, (source, destination)) in rollout_moves.iter().enumerate() {
-        if let Err(err) = std::fs::rename(source, destination) {
+        if let Err(err) = move_rollout(source, destination) {
             if let Err(restore_err) = restore_rollout_moves(&rollout_moves[..index]) {
                 return Err(ThreadStoreError::Internal {
                     message: format!(

@@ -8,22 +8,23 @@ use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Weak;
 
-use super::AdditionalContextStore;
 use super::auto_compact_window::AutoCompactWindow;
 use super::auto_compact_window::AutoCompactWindowIds;
 use super::auto_compact_window::AutoCompactWindowSnapshot;
-use super::auto_compact_window::ContextWindowIdGenerator;
 use super::vrs_live_cache::VrsCacheCut;
 use super::vrs_live_cache::VrsLiveCache;
 use super::vrs_live_cache::VrsPublication;
 use crate::TurnStartOptions;
 use crate::agent::host::ServiceTierAcceptance;
+use crate::config::Config;
 use crate::context_manager::ContextManager;
 use crate::session::PreviousTurnSettings;
 use crate::session::session::SessionConfiguration;
 use crate::session::startup_prewarm::SessionStartupPrewarmHandle;
 use crate::session::time_reminder::CurrentTimeReminderState;
+use crate::session::turn_context::TurnContext;
 use codex_history::ResponseItemEnvelope;
 use codex_history::TurnAttribution;
 use codex_protocol::SessionId;
@@ -74,6 +75,9 @@ impl ReasoningEffortPin {
 /// Persistent, session-scoped state previously stored directly on `Session`.
 pub(crate) struct SessionState {
     pub(crate) session_configuration: SessionConfiguration,
+    /// Config identities reachable from the current one through Guardian-only publications.
+    /// A mismatch with the last entry means another kind of update replaced the config.
+    pub(crate) guardian_config_snapshots: Vec<Weak<Config>>,
     /// Shared root tier publication starts when the runtime wins registration.
     pub(crate) shared_service_tier_pending: bool,
     /// Receipt for the current host root tier, retained for callers retrying that commit.
@@ -88,6 +92,8 @@ pub(crate) struct SessionState {
     /// A missing VRS insertion invalidates subsequent input until the session is reopened.
     pub(crate) vrs_recording_error: Option<String>,
     vrs_live_cache: VrsLiveCache,
+    /// Durable injected mail awaiting an ordinary mailbox wake; never re-enqueued as input.
+    pub(crate) pending_recorded_mail_sequence: u64,
     /// Newly recorded files awaiting best-effort lookup after the input batch is durable.
     pub(crate) pending_audio_duration_ids: BTreeSet<String>,
     /// Cancels work bound to discarded history or a superseded Guardian evidence policy.
@@ -95,7 +101,6 @@ pub(crate) struct SessionState {
     pub(crate) latest_rate_limits: Option<RateLimitSnapshot>,
     pub(crate) latest_token_usage_record: Option<TokenUsageRecord>,
     pub(crate) mcp_dependency_prompted: HashSet<String>,
-    pub(crate) additional_context: AdditionalContextStore,
     /// Settings used by the latest regular user turn, used for turn-to-turn
     /// model/realtime handling on subsequent regular turns (including full-context
     /// reinjection after resume or `/compact`).
@@ -109,6 +114,7 @@ pub(crate) struct SessionState {
     pub(crate) restored_turn_routing: Option<(String, Vec<String>)>,
     /// Runtime accounting state for the active auto-compaction window.
     auto_compact_window: AutoCompactWindow,
+    pub(crate) last_sampling_cot_removed: Option<bool>,
     /// Original request effort for the current model while configuration updates remain active.
     pub(crate) reasoning_effort_pin: ReasoningEffortPin,
     /// Set under the state lock before shutdown takes the last warmup handle.
@@ -128,26 +134,24 @@ impl SessionState {
     /// Create a new session state mirroring previous `State::default()` semantics.
     #[cfg(test)]
     pub(crate) fn new(session_configuration: SessionConfiguration) -> Self {
-        let context_window_id_generator: ContextWindowIdGenerator =
-            Arc::new(codex_protocol::ContextWindowId::new_uuid_v7);
+        let history = ContextManager::default();
         Self::new_with_auto_compact_window_ids(
             session_configuration,
-            AutoCompactWindowIds::new_initial(context_window_id_generator()),
-            context_window_id_generator,
-            ContextManager::default(),
+            AutoCompactWindowIds::new_initial(history.context_ids().next_window()),
+            history,
         )
     }
 
     pub(crate) fn new_with_auto_compact_window_ids(
         session_configuration: SessionConfiguration,
         auto_compact_window_ids: AutoCompactWindowIds,
-        _context_window_id_generator: ContextWindowIdGenerator,
         history: ContextManager,
     ) -> Self {
         Self {
             active_disabled_plugin_ids: Vec::new(),
             persisted_dynamic_tools: Arc::clone(&session_configuration.dynamic_tools),
             session_configuration,
+            guardian_config_snapshots: Vec::new(),
             shared_service_tier_pending: false,
             service_tier_acceptance: None,
             base_instructions_provenance: None,
@@ -155,11 +159,12 @@ impl SessionState {
             vrs_recording_error: None,
             vrs_live_cache: VrsLiveCache::default(),
             pending_audio_duration_ids: BTreeSet::new(),
+            pending_recorded_mail_sequence: 0,
             history_reset: CancellationToken::new(),
             latest_rate_limits: None,
             latest_token_usage_record: None,
+            last_sampling_cot_removed: None,
             mcp_dependency_prompted: HashSet::new(),
-            additional_context: AdditionalContextStore::default(),
             previous_turn_settings: None,
             last_started_turn_id: None,
             turn_attribution: None,
@@ -202,6 +207,10 @@ impl SessionState {
         let pending = self.initial_settings_pending;
         self.initial_settings_pending = false;
         pending
+    }
+
+    pub(crate) fn initial_settings_pending(&self) -> bool {
+        self.initial_settings_pending
     }
 
     pub(crate) fn clone_history(&self) -> ContextManager {
@@ -269,8 +278,10 @@ impl SessionState {
         reference_context_item: Option<TurnContextItem>,
     ) {
         self.vrs_live_cache.reset();
+        self.last_sampling_cot_removed = None;
         self.turn_attribution = None;
         self.restored_turn_routing = None;
+        self.pending_recorded_mail_sequence = 0;
         self.history.replace_annotated(items);
         std::mem::take(&mut self.history_reset).cancel();
         self.history
@@ -285,16 +296,16 @@ impl SessionState {
     pub(crate) fn record_token_usage(
         &mut self,
         thread_id: ThreadId,
-        turn_id: &str,
+        turn: &TurnContext,
         session_id: SessionId,
-        root_turn_id: String,
         response_id: String,
+        sampling_model: Option<&str>,
         usage: &TokenUsage,
     ) -> TokenUsageRecord {
         let mut turn_token_usage = self
             .latest_token_usage_record
             .as_ref()
-            .filter(|record| record.turn_id == turn_id)
+            .filter(|record| record.turn_id == turn.sub_id)
             .map_or_else(TokenUsage::default, |record| {
                 record.turn_token_usage.clone()
             });
@@ -308,10 +319,15 @@ impl SessionState {
         thread_token_usage.add_assign(usage);
         let record = TokenUsageRecord {
             thread_id,
-            turn_id: turn_id.to_string(),
+            turn_id: turn.sub_id.clone(),
             session_id,
-            root_turn_id,
+            root_turn_id: turn.root_turn_id(),
             response_id,
+            model: Some(
+                sampling_model
+                    .unwrap_or(&turn.turn_metadata_state.turn_model)
+                    .to_owned(),
+            ),
             usage: usage.clone(),
             turn_token_usage,
             thread_token_usage,
@@ -333,7 +349,10 @@ impl SessionState {
             .turn_attribution
             .as_ref()
             .filter(|attribution| attribution.turn_id == turn_id)
-            .map(TurnAttribution::start_options)
+            .map(|attribution| TurnStartOptions {
+                client_turn_id: attribution.client_turn_id.clone(),
+                ..attribution.start_options()
+            })
             .unwrap_or_default();
         if let Some(context) = self
             .reference_context_item()

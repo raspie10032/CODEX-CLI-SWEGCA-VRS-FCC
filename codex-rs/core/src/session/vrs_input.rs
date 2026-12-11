@@ -13,6 +13,8 @@ use std::time::Instant;
 
 use codex_history::ResponseItemEnvelope;
 use codex_history::RolloutItem;
+use codex_models_manager::manager::ModelsManager;
+use codex_models_manager::manager::RefreshStrategy;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::BaseInstructions;
@@ -170,10 +172,24 @@ fn decode_assembled_items(values: Vec<serde_json::Value>) -> Result<Vec<Response
 ///
 /// This is the path-based half of D3 A10/A13/A20. It has the same NotReady behavior as the live
 /// session entrance and deliberately has no accumulated-history fallback.
+///
+/// This form has no session to take a limit from and so uses the store default (258,400); it is
+/// kept for callers that have none. Callers that know the consuming session or model must use
+/// [`vrs_history_for_path_with_limit`] (V117-06b).
 pub(crate) async fn vrs_history_for_path(path: &Path) -> Result<ContextManager, VrsError> {
+    vrs_history_for_path_with_limit(path, None).await
+}
+
+/// [`vrs_history_for_path`] under an explicit input limit: the limit of the session and model
+/// that consume the history (see [`Session::model_input_limit`], [`config_input_limit`]).
+/// `None` means the store default, as in the plain form.
+pub(crate) async fn vrs_history_for_path_with_limit(
+    path: &Path,
+    limit: Option<u64>,
+) -> Result<ContextManager, VrsError> {
     let path = path.to_path_buf();
     let assembled = loop {
-        match codex_vrs::assemble_with_budget(&path, None) {
+        match codex_vrs::assemble_with_budget(&path, limit) {
             Err(VrsError::NotReady) => {
                 let wait_path = path.clone();
                 tokio::task::spawn_blocking(move || codex_vrs::wait(&wait_path, 1000))
@@ -184,7 +200,10 @@ pub(crate) async fn vrs_history_for_path(path: &Path) -> Result<ContextManager, 
         }
     };
     let (rejected_audio_file_ids, always_retained) = durable_facts_for_path(&path).await?;
-    let mut history = ContextManager::new(Session::new_item_id_generator());
+    let mut history = ContextManager::new(
+        codex_thread_context_ids::ThreadContextIds::for_thread(),
+        /*retention*/ None,
+    );
     history.restore_rejected_audio_file_ids(rejected_audio_file_ids);
     history.restore_always_retained(always_retained);
     history.replace_assembled(decode_assembled_items(assembled.items)?);
@@ -219,12 +238,21 @@ async fn durable_facts_for_path(
             }
         };
         match rollout_line.item {
-            RolloutItem::EventMsg(EventMsg::TurnComplete(completed)) => {
-                if let Some(error) = completed.error {
-                    rejected.extend(error.rejected_audio_file_ids);
+            RolloutItem::Compacted(compacted) => {
+                if let Some(metadata) = &compacted.resume_metadata {
+                    rejected.extend(metadata.rejected_audio_file_ids.iter().cloned());
                 }
             }
-            RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) => {
+            RolloutItem::EventMsg {
+                metadata: Some(metadata),
+                ..
+            } => {
+                rejected.extend(metadata.rejected_audio_file_ids.iter().cloned());
+            }
+            RolloutItem::EventMsg {
+                event: EventMsg::ThreadRolledBack(rollback),
+                ..
+            } => {
                 retention.rollback(rollback.num_turns);
             }
             RolloutItem::ResponseItem(envelope) => {
@@ -271,7 +299,7 @@ pub(crate) async fn vrs_prompt_input(
             "VRS assembled an empty model input; the request was not sent".to_string(),
         ));
     }
-    let mut assembled = ContextManager::new(Arc::clone(&sess.item_id_generator));
+    let mut assembled = ContextManager::new(sess.context_ids.clone(), /*retention*/ None);
     {
         let state = sess.state.lock().await;
         assembled.restore_rejected_audio_file_ids(Arc::unwrap_or_clone(
@@ -310,13 +338,39 @@ async fn session_input_limit(sess: &Session) -> u64 {
         (
             Arc::clone(&configuration.step_settings),
             configuration.model_info_overrides.clone(),
-            configuration.original_config_do_not_use.model_context_window,
+            configuration
+                .original_config_do_not_use
+                .model_context_window,
         )
     };
     let model = settings
         .resolve_model_info(sess.services.models_manager.as_ref(), &overrides)
         .await;
     let limit = codex_guardian_context::effective_input_token_limit(&model, configured_window);
+    u64::try_from(limit).unwrap_or(u64::MAX)
+}
+
+/// The input limit a thread started from `config` will have, for assemblies that run before the
+/// thread's session exists (V117-06b). Mirrors [`session_input_limit`]: the model the config
+/// selects under the config's window.
+pub(crate) async fn config_input_limit(
+    models_manager: &dyn ModelsManager,
+    config: &crate::config::Config,
+    allow_provider_model_fallback: bool,
+) -> u64 {
+    let model = models_manager
+        .get_default_model(
+            &config.model,
+            allow_provider_model_fallback,
+            RefreshStrategy::InMemory,
+            config.http_client_factory(),
+        )
+        .await;
+    let info = models_manager
+        .get_model_info(model.as_str(), &config.to_models_manager_config())
+        .await;
+    let limit =
+        codex_guardian_context::effective_input_token_limit(&info, config.model_context_window);
     u64::try_from(limit).unwrap_or(u64::MAX)
 }
 
@@ -399,6 +453,12 @@ impl Session {
         let mut history = state.history.with_assembled_items(items);
         history.restore_always_retained(always_retained);
         Ok(history)
+    }
+
+    /// The input limit of this session's selected model (V117-06b), for assemblies that read a
+    /// history by path on this session's behalf.
+    pub(crate) async fn model_input_limit(&self) -> u64 {
+        session_input_limit(self).await
     }
 
     /// One immutable generation per live Session; insertion and assembly share this identity,
@@ -587,7 +647,8 @@ mod tests {
             ],
         );
         let mut history = crate::context_manager::ContextManager::new(
-            crate::session::session::Session::new_item_id_generator(),
+            codex_thread_context_ids::ThreadContextIds::for_thread(),
+            /*retention*/ None,
         );
         history.restore_rejected_audio_file_ids(BTreeSet::from(["file_rejected".to_string()]));
 
@@ -633,36 +694,46 @@ mod tests {
             RolloutItem::ResponseItem(rejected_only.into()),
             RolloutItem::ResponseItem(later_rejected_only.into()),
             RolloutItem::ResponseItem(unchanged.clone().into()),
-            RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
-                root_turn_id: None,
-                turn_id: "turn-audio-rejection".to_string(),
-                last_agent_message: None,
-                error: Some(ErrorEvent {
-                    message: "invalid recording".to_string(),
-                    codex_error_info: None,
+            RolloutItem::EventMsg {
+                event: EventMsg::TurnComplete(TurnCompleteEvent {
+                    root_turn_id: None,
+                    client_turn_id: None,
+                    turn_id: "turn-audio-rejection".to_string(),
+                    last_agent_message: None,
+                    error: Some(ErrorEvent {
+                        message: "invalid recording".to_string(),
+                        codex_error_info: None,
+                        misalignment: None,
+                    }),
+                    started_at: None,
+                    completed_at: None,
+                    duration_ms: None,
+                    time_to_first_token_ms: None,
+                }),
+                metadata: Some(codex_history::RolloutEventMetadata {
                     rejected_audio_file_ids: vec!["file_rejected".to_string()],
-                    misalignment: None,
                 }),
-                started_at: None,
-                completed_at: None,
-                duration_ms: None,
-                time_to_first_token_ms: None,
-            })),
-            RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
-                root_turn_id: None,
-                turn_id: "turn-later-audio-rejection".to_string(),
-                last_agent_message: None,
-                error: Some(ErrorEvent {
-                    message: "second invalid recording".to_string(),
-                    codex_error_info: None,
+            },
+            RolloutItem::EventMsg {
+                event: EventMsg::TurnComplete(TurnCompleteEvent {
+                    root_turn_id: None,
+                    client_turn_id: None,
+                    turn_id: "turn-later-audio-rejection".to_string(),
+                    last_agent_message: None,
+                    error: Some(ErrorEvent {
+                        message: "second invalid recording".to_string(),
+                        codex_error_info: None,
+                        misalignment: None,
+                    }),
+                    started_at: None,
+                    completed_at: None,
+                    duration_ms: None,
+                    time_to_first_token_ms: None,
+                }),
+                metadata: Some(codex_history::RolloutEventMetadata {
                     rejected_audio_file_ids: vec!["file_later_rejected".to_string()],
-                    misalignment: None,
                 }),
-                started_at: None,
-                completed_at: None,
-                duration_ms: None,
-                time_to_first_token_ms: None,
-            })),
+            },
         ];
         let file = tempfile::NamedTempFile::new().expect("rollout file");
         let path = file.path().to_path_buf();
@@ -703,6 +774,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn path_history_with_limit_overflows_below_the_store_default() {
+        use codex_history::RolloutItem;
+
+        // About 8,000 estimated tokens of required direct user input: above a 3,891 limit, far
+        // below the store default of 258,400 that the plain path form uses.
+        let item = message(
+            "user",
+            vec![ContentItem::InputText {
+                text: "required direct user input ".repeat(1200),
+            }],
+        );
+        let file = tempfile::NamedTempFile::new().expect("rollout file");
+        let path = file.path().to_path_buf();
+        let line =
+            codex_rollout::encode_rollout_line(&RolloutItem::ResponseItem(item.into()), Some(0))
+                .expect("encode rollout line")
+                .into_bytes();
+        std::fs::write(&path, &line).expect("write rollout file");
+        codex_vrs::insert(&path, 0, &line).expect("insert rollout line into VRS");
+
+        assert!(super::vrs_history_for_path(&path).await.is_ok());
+        assert!(matches!(
+            super::vrs_history_for_path_with_limit(&path, Some(3_891)).await,
+            Err(codex_vrs::VrsError::OverWindow)
+        ));
+        assert!(
+            super::vrs_history_for_path_with_limit(&path, Some(272_000))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
     async fn path_durable_facts_restore_retention_and_apply_rollbacks() {
         use codex_history::CodexHarnessMetadata;
         use codex_history::ResponseItemEnvelope;
@@ -738,21 +842,26 @@ mod tests {
             RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
                 num_turns: 1,
             })),
-            RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
-                root_turn_id: None,
-                turn_id: "turn-audio-rejection".to_string(),
-                last_agent_message: None,
-                error: Some(ErrorEvent {
-                    message: "invalid recording".to_string(),
-                    codex_error_info: None,
-                    rejected_audio_file_ids: vec!["file_rejected".to_string()],
-                    misalignment: None,
+            RolloutItem::EventMsg {
+                event: EventMsg::TurnComplete(TurnCompleteEvent {
+                    root_turn_id: None,
+                    client_turn_id: None,
+                    turn_id: "turn-audio-rejection".to_string(),
+                    last_agent_message: None,
+                    error: Some(ErrorEvent {
+                        message: "invalid recording".to_string(),
+                        codex_error_info: None,
+                        misalignment: None,
+                    }),
+                    started_at: None,
+                    completed_at: None,
+                    duration_ms: None,
+                    time_to_first_token_ms: None,
                 }),
-                started_at: None,
-                completed_at: None,
-                duration_ms: None,
-                time_to_first_token_ms: None,
-            })),
+                metadata: Some(codex_history::RolloutEventMetadata {
+                    rejected_audio_file_ids: vec!["file_rejected".to_string()],
+                }),
+            },
         ];
         let file = tempfile::NamedTempFile::new().expect("rollout file");
         let path = file.path().to_path_buf();
@@ -878,7 +987,8 @@ mod tests {
             original,
             super::normalize_for_prompt(
                 crate::context_manager::ContextManager::new(
-                    Arc::clone(&session.item_id_generator,)
+                    session.context_ids.clone(),
+                    /*retention*/ None,
                 ),
                 vec![item],
                 &large.settings.model_info.input_modalities,

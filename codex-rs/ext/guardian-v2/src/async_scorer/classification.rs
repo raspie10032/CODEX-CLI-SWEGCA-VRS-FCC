@@ -25,6 +25,7 @@ use codex_extension_api::ExtensionEventSink;
 use codex_extension_api::ExtensionMetrics;
 use codex_extension_api::ExtensionWarning;
 use codex_extension_api::McpToolContext;
+use codex_guardian_context::ContextBudgeting;
 use codex_guardian_context::ContextTarget;
 use codex_guardian_context::PlannedAction;
 use codex_guardian_context::PlannedActionKind;
@@ -57,6 +58,7 @@ use super::trusted_tools::trusted_tool_context;
 
 pub(super) struct Classification {
     pub(super) reservation: Reservation,
+    pub(super) probe_comparison: Option<super::probe_shadow::ProbeComparison>,
     pub(super) classification_started_at: Instant,
     pub(super) decisions_sampler: Option<Arc<super::decisions::DecisionsSampler>>,
     pub(super) guardian_config: GuardianV2Config,
@@ -76,11 +78,11 @@ pub(super) struct Classification {
     pub(super) thread: Arc<CodexThread>,
     pub(super) config: Arc<Config>,
     pub(super) context_mode: GuardianContextMode,
+    pub(super) max_input_tokens: usize,
     pub(super) call_id: String,
     pub(super) mcp_tool: Option<McpToolContext>,
     pub(super) planned_action: String,
     pub(super) sync_reviews: Vec<Arc<GuardianReviewEvidenceRecord>>,
-    pub(super) trusted_user_inputs: Vec<codex_guardian_context::TrustedUserAnswer>,
     pub(super) authorization_version: GuardianAuthorizationVersion,
     pub(super) history: Arc<dyn ConversationHistorySnapshot>,
     pub(super) local_trusted_skill_paths: Vec<String>,
@@ -111,6 +113,7 @@ impl Classification {
     pub(super) async fn run(self) {
         let Self {
             reservation,
+            probe_comparison,
             classification_started_at,
             decisions_sampler,
             guardian_config,
@@ -130,11 +133,11 @@ impl Classification {
             thread,
             config,
             context_mode,
+            max_input_tokens,
             call_id,
             mcp_tool,
             planned_action,
             sync_reviews,
-            trusted_user_inputs,
             authorization_version,
             history,
             local_trusted_skill_paths,
@@ -143,7 +146,7 @@ impl Classification {
             score_authorization,
         } = self;
         let generation = reservation.generation.clone();
-        let active = Arc::clone(&reservation.active);
+        let active = reservation.active.clone();
         let pending_score = PendingScore {
             progress: Arc::clone(&score_progress),
             index: tool_call_index,
@@ -174,23 +177,26 @@ impl Classification {
         else {
             record_classification(
                 metrics.as_deref(),
+                probe_comparison.as_ref(),
                 context_mode,
                 classification_started_at.elapsed(),
                 "superseded",
+                /*classification_risk*/ None,
                 /*failure_reason*/ None,
             );
             return;
         };
-        let mut truncations = ClassificationTruncations::default();
         let root_snapshot = match root_snapshot {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 score_progress.fail_closed(sampled_at, tool_call_index);
                 record_classification(
                     metrics.as_deref(),
+                    probe_comparison.as_ref(),
                     context_mode,
                     classification_started_at.elapsed(),
                     "failure",
+                    /*classification_risk*/ None,
                     Some("context_assembly_error"),
                 );
                 event_sink.emit_warning(ExtensionWarning {
@@ -201,6 +207,7 @@ impl Classification {
                 return;
             }
         };
+        let mut truncations = ClassificationTruncations::default();
         let mut trusted_skills = TrustedSkillInvocations::default();
         for path in local_trusted_skill_paths.iter().chain(
             root_snapshot
@@ -220,14 +227,12 @@ impl Classification {
             .map(|snapshot| snapshot.review_context_revision);
 
         let score_authorization = ScoreAuthorization {
-            local: authorization_version,
-            review_context_revision,
             root: root_authorization_version,
             root_review_context_revision,
-            model: parent_model.clone(),
             ..score_authorization
         };
         let action_section = PlannedAction {
+            arguments_truncated: false,
             tool_descriptions: None,
             kind: PlannedActionKind::Command {
                 json: planned_action.clone(),
@@ -261,6 +266,18 @@ impl Classification {
             .collect::<Vec<_>>();
         let transcript =
             PreviousReviews::try_from_fragments(review_fragments).and_then(|reviews| {
+                let budgeting = if guardian_config.transcript.elastic.is_some() {
+                    ContextBudgeting::Elastic
+                } else {
+                    ContextBudgeting::Fixed
+                };
+                let retained = history
+                    .retained_context()
+                    .map(|context| budgeting.retained_message_view(context));
+                let answers = retained
+                    .as_deref()
+                    .map(codex_guardian_context::collect_verified_answer_candidates)
+                    .unwrap_or_default();
                 let context_input = ContextInput {
                     target: ContextTarget::Async,
                     history: history.as_ref(),
@@ -271,7 +288,7 @@ impl Classification {
                     root_conversation_candidates: root_snapshot
                         .as_ref()
                         .and_then(|snapshot| snapshot.request_candidates.as_ref()),
-                    trusted_user_answers: &trusted_user_inputs,
+                    trusted_user_answers: &answers,
                     planned_action: Some(&action_section),
                     permissions: Some(&score_authorization.permissions),
                     previous_reviews: Some(&reviews),
@@ -279,7 +296,9 @@ impl Classification {
                     trusted_skill_paths: &trusted_skill_paths,
                     node_repl_images: Some(&node_repl_images),
                 };
-                guardian_config.transcript.collect_context(context_input)
+                guardian_config
+                    .transcript
+                    .collect_with_retained(context_input, retained.as_deref())
             });
         let evidence = match transcript {
             Ok(transcript) => transcript,
@@ -287,9 +306,11 @@ impl Classification {
                 score_progress.fail_closed(sampled_at, tool_call_index);
                 record_classification(
                     metrics.as_deref(),
+                    probe_comparison.as_ref(),
                     context_mode,
                     classification_started_at.elapsed(),
                     "failure",
+                    /*classification_risk*/ None,
                     Some("context_build_error"),
                 );
                 event_sink.emit_warning(ExtensionWarning {
@@ -312,10 +333,11 @@ impl Classification {
         let mut classification_finished_at = None;
         let mut classifier_turn_id = None;
         let result: Result<ClassificationOutcome, String> = async {
-            let review_model = if config.guardian_policy_config.is_none()
+            let review_model = if (config.guardian_model_provider.is_some()
+                || config.guardian_policy_config.is_none())
                 && let Some(parent_model) = parent_model.as_ref()
             {
-                Some(codex_core::guardian_policy_model(&thread, &config, Arc::clone(parent_model)).await)
+                Some(codex_core::guardian_policy_model(&thread, &config, Arc::clone(parent_model)).await.map_err(|error| error.to_string())?)
             } else {
                 None
             };
@@ -329,7 +351,7 @@ impl Classification {
             // Retries keep the classification's inference turn identity.
             let request_turn_id = Uuid::now_v7();
             let sampling = LunaSamplingRequest {
-                item_id_generator: Arc::clone(thread.item_id_generator()),
+                context_ids: thread.context_ids().clone(),
                 cyber_access_program,
                 parent_response_id,
                 instructions,
@@ -337,6 +359,7 @@ impl Classification {
                 input: Vec::new(),
                 reasoning_effort: guardian_config.reasoning_effort.clone(),
                 parent_turn_id: turn_id.clone(),
+                usage: None,
                 root_turn_id,
                 pending_score: None,
                 turn_id: request_turn_id,
@@ -345,6 +368,7 @@ impl Classification {
             let request = ConversationRequest {
                 evidence,
                 sampling,
+                max_input_tokens,
                 reset_token_limit: guardian_config.async_classifier_conversation_token_limit,
                 ready,
                 authorization: score_authorization.clone(),
@@ -414,14 +438,16 @@ impl Classification {
                 ),
                 sampled_at: Some(sampled_at.into()),
             };
-            if !score_authorization
-                .is_current(&thread)
-                .await
-                .map_err(|error| error.to_string())?
-                || !active.load(std::sync::atomic::Ordering::Acquire)
+            let current = score_authorization.is_current(&thread).await;
+            if !*active.borrow()
                 || generation.strong_count() == 0
+                || matches!(current, Ok(false))
             {
                 return Ok(ClassificationOutcome::Superseded);
+            }
+            if let Err(error) = current {
+                failure_reason = "context_assembly_error";
+                return Err(error.to_string());
             }
             let accepted =
                 score_progress.publish(score.clone(), score_authorization, tool_call_index);
@@ -471,9 +497,11 @@ impl Classification {
         };
         record_classification(
             metrics.as_deref(),
+            probe_comparison.as_ref(),
             context_mode,
             duration,
             outcome,
+            classification_risk,
             result.is_err().then_some(failure_reason),
         );
         if let Some(analytics) = analytics {

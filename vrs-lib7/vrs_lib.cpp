@@ -37,6 +37,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <dlfcn.h>
 #include <climits>
 #include <linux/futex.h>
 #include <sys/syscall.h>
@@ -1088,6 +1089,8 @@ struct Sess {
   // ---- lineage and instruction state
   std::atomic<const Segs*> segs{nullptr};
   std::atomic<int> seg_state{0};   // 0 = not set up, 1 = being set up, 2 = set up
+  std::atomic<int> zst_tried{0};   // V117-05: the parent of this fork was looked for as .jsonl.zst / archived_sessions/ (once)
+  std::atomic<int> zst_err{0};     // V117-05: a parent rollout was found there but could not be read
   std::atomic<int> lin_pending{0}; // VI-11: the parent has not reached the fork ordinal yet
   std::atomic<WNode*> waiters{nullptr};
   std::atomic<uint64_t> wait_key{0};  // the (parent, ordinal) this session registered for
@@ -3119,7 +3122,7 @@ bool insert_line(Store& S, Sess& ss, uint64_t off, const char* p, size_t len, bo
   }
   if (ty == "event_msg") {
     const auto pt = find_field(line, "\"payload\":{\"type\":\"", 200);
-    if (pt == "task_started") L.fl |= LF_START; else if (pt == "task_complete") L.fl |= LF_COMPLETE;
+    if (pt == "task_started") { if (!(L.fl & LF_BAD)) L.fl |= LF_START; /* V117-03: a line without an ordinal counts nothing, a turn start included */ } else if (pt == "task_complete") L.fl |= LF_COMPLETE;
   }
   if (isitem) {
     const uint32_t id = S.nit.fetch_add(1) + 1;
@@ -3289,10 +3292,120 @@ void merge_inherited(Store& S, Sess& ss, const std::vector<std::array<uint32_t, 
     delete nw;
   }
 }
+// ---------------- V117-05: a fork parent that is not a plain .jsonl in the store ----------------
+// The app compresses old rollouts to <name>.jsonl.zst and moves some to archived_sessions/ (a sibling of the sessions directory). A parent found there is
+// made a session of its own: a .jsonl is taken where it lies, a .zst is decompressed into <index_dir>/_zst/<name>.jsonl (this one parent only; an
+// existing copy is reused, it is written under a temporary name and renamed). The work is local to the one parent; nothing global is added.
+// libzstd is bound at run time (dlopen of libzstd.so.1), so the archive needs no extra link flag.
+std::string canon_path(const Store& S, const char* p);
+Sess* get_sess(Store& S, const std::string& p, bool create);
+void ingest_file_tail(Store& S, Sess& ss, bool restore);
+struct ZstApi {
+  void* (*create)(); size_t (*free_)(void*); size_t (*init)(void*);
+  size_t (*dec)(void*, void*, void*); unsigned (*is_err)(size_t);
+  struct Out { void* dst; size_t size, pos; }; struct In { const void* src; size_t size, pos; };
+};
+const ZstApi* zst_api() {
+  static const ZstApi* api = [] () -> const ZstApi* {
+    static ZstApi a{};
+    void* h = dlopen("libzstd.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!h) return nullptr;
+    a.create = (void* (*)())dlsym(h, "ZSTD_createDStream"); a.free_ = (size_t (*)(void*))dlsym(h, "ZSTD_freeDStream");
+    a.init = (size_t (*)(void*))dlsym(h, "ZSTD_initDStream"); a.dec = (size_t (*)(void*, void*, void*))dlsym(h, "ZSTD_decompressStream");
+    a.is_err = (unsigned (*)(size_t))dlsym(h, "ZSTD_isError");
+    return a.create && a.free_ && a.init && a.dec && a.is_err ? &a : nullptr;
+  }();
+  return api;
+}
+bool zst_decompress(const std::string& src, const std::string& dst) {  // false = could not (no library, damaged file, no space)
+  const ZstApi* z = zst_api();
+  if (!z) return false;
+  FILE* in = ::fopen(src.c_str(), "rb");
+  if (!in) return false;
+  const std::string tmp = dst + ".tmp" + std::to_string(::getpid()) + "_" + std::to_string((unsigned long long)std::hash<std::thread::id>()(std::this_thread::get_id()));
+  FILE* out = ::fopen(tmp.c_str(), "wb");
+  void* ds = z->create();
+  bool ok = out && ds && !z->is_err(z->init(ds));
+  std::vector<char> ib(1 << 17), ob(1 << 18);
+  bool done = false;
+  while (ok && !done) {
+    const size_t n = ::fread(ib.data(), 1, ib.size(), in);
+    if (n == 0) { ok = false; break; }  // truncated: the frame did not end
+    ZstApi::In i{ib.data(), n, 0};
+    while (ok && i.pos < i.size) {
+      ZstApi::Out o{ob.data(), ob.size(), 0};
+      const size_t r = z->dec(ds, &o, &i);
+      if (z->is_err(r)) { ok = false; break; }
+      if (o.pos && ::fwrite(ob.data(), 1, o.pos, out) != o.pos) { ok = false; break; }
+      if (r == 0) { done = true; break; }  // end of the last frame
+    }
+  }
+  if (ds) z->free_(ds);
+  ::fclose(in);
+  if (out && ::fclose(out) != 0) ok = false;
+  if (ok && ::rename(tmp.c_str(), dst.c_str()) != 0) ok = false;
+  if (!ok) ::unlink(tmp.c_str());
+  return ok;
+}
+// look for <id>.jsonl / <id>.jsonl.zst below `dir`; a plain file wins over a compressed one
+bool find_rollout(const std::string& dir, const std::string& pid, std::string& hit, bool& isz) {
+  std::error_code ec;
+  if (!fs::is_directory(dir, ec)) return false;
+  const std::string a = pid + ".jsonl", b = pid + ".jsonl.zst";
+  bool found = false;
+  for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), e; !ec && it != e; it.increment(ec)) {
+    std::error_code e2;
+    if (it->is_symlink(e2) || !it->is_regular_file(e2)) continue;
+    const std::string n = it->path().filename().string();
+    const bool ea = n.size() >= a.size() && n.compare(n.size() - a.size(), a.size(), a) == 0;
+    const bool eb = n.size() >= b.size() && n.compare(n.size() - b.size(), b.size(), b) == 0;
+    if (ea) { hit = it->path().string(); isz = false; return true; }
+    if (eb && !found) { hit = it->path().string(); isz = true; found = true; }
+  }
+  return found;
+}
+// walk the chain of parents of ss; a parent the store does not know is looked for in sessions/ (.zst) and archived_sessions/ and made a session
+void adopt_parents(Store& S, Sess& ss) {
+  Sess* cur = &ss;
+  for (int depth = 0; depth < 16 && cur->meta_pub.load(std::memory_order_acquire) && !cur->fpar.empty(); depth++) {
+    uint32_t psg = find_parent(S, cur->fpar);
+    if (!psg) {
+      if (cur->zst_tried.exchange(1, std::memory_order_acq_rel)) return;  // looked once; a miss stays a miss
+      const std::string pid = cur->fpar;
+      if (pid.size() != 36) return;
+      std::string hit; bool isz = false;
+      bool f = find_rollout(S.sdir, pid, hit, isz);
+      if (!f || isz) {
+        std::string h2; bool z2 = false;
+        if (find_rollout(fs::path(S.sdir).parent_path().string() + "/archived_sessions", pid, h2, z2) && (!f || !z2)) { hit = h2; isz = z2; f = true; }
+      }
+      if (!f) return;  // the parent is not on this machine: as before, a fork without its parent has no inherited prefix
+      std::string path = hit;
+      if (isz) {
+        const std::string dir = (S.idir.empty() ? (fs::temp_directory_path().string() + "/vrs_zst") : S.idir) + "/_zst";
+        std::error_code ec; fs::create_directories(dir, ec);
+        std::string nm = fs::path(hit).filename().string(); nm.resize(nm.size() - 4);  // drop ".zst"
+        path = dir + "/" + nm;
+        struct stat st;
+        if (::stat(path.c_str(), &st) != 0 || st.st_size == 0) {
+          if (!zst_decompress(hit, path)) { fprintf(stderr, "vrs: cannot read the compressed parent rollout %s\n", hit.c_str()); cur->zst_err.store(1, std::memory_order_release); return; }
+        }
+      }
+      Sess* ps = get_sess(S, canon_path(S, path.c_str()), true);
+      if (!ps) { cur->zst_err.store(1, std::memory_order_release); return; }
+      if (!ps->is_base && !ps->memmode && ps->front.load(std::memory_order_acquire) == 0) ingest_file_tail(S, *ps, false);  // read this one parent now, so a first look that takes what is there (force) sees it
+      psg = find_parent(S, cur->fpar);  // fidmap holds it already: the file name carries the id
+      if (!psg) return;
+    }
+    if (psg == cur->sg) return;
+    cur = &S.sx(psg);
+  }
+}
 // set the lineage of ss up (once). true = it is set up. Nobody waits: a thread that finds it being set up by another leaves it to that thread, which goes on to count.
 bool ensure_segs(Store& S, Sess& ss, bool force) {
   if (ss.seg_state.load(std::memory_order_seq_cst) == 2) return true;
   if (!ss.meta_pub.load(std::memory_order_acquire)) return false;  // no first line yet
+  adopt_parents(S, ss);  // V117-05
   LinWait w;
   auto segs = compute_segs(S, ss.sg, 0, force, w);
   if (w.pending) { ss.lin_pending.store(1, std::memory_order_release); setup_waiter(S, ss, w); return false; }
@@ -4005,6 +4118,11 @@ int assemble_impl(Store& S, const char* path, uint64_t B, char** json, size_t* j
   if (!ss->is_base && !ss->memmode && ss->front.load(std::memory_order_acquire) == 0) ingest_file_tail(S, *ss, false);  // a file nobody inserted yet: read it once
   EbrGuard guard(S);  // the observers and A0 sets the answer is made of are not freed under it
   ensure_segs(S, *ss, false);
+  if (ss->zst_err.load(std::memory_order_acquire)) {  // V117-05: a parent rollout exists but cannot be read: say so, no silent empty lineage
+    static const char m[] = "{\"ok\":false,\"error\":\"parent rollout unreadable (.zst)\"}";
+    char* e = (char*)std::malloc(sizeof m); if (!e) return -4;
+    std::memcpy(e, m, sizeof m); *json = e; *jlen = sizeof m - 1; return -6;
+  }
   Snap sn;
   if (!read_state(S, *ss, sn)) return 1;  // VI-11: the lineage cannot be told yet
   Asm A; bool lemma = false;

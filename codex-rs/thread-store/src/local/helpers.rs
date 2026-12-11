@@ -1,8 +1,11 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::fs::File;
 use std::fs::FileTimes;
 use std::fs::OpenOptions;
+use std::io;
+use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -107,9 +110,105 @@ pub(super) fn touch_modified_time(path: &Path) -> std::io::Result<()> {
     OpenOptions::new().append(true).open(path)?.set_times(times)
 }
 
-pub(super) fn restore_rollout_moves(moves: &[(PathBuf, PathBuf)]) -> std::io::Result<()> {
+pub(super) fn move_rollout(source: &Path, destination: &Path) -> io::Result<()> {
+    match std::fs::rename(source, destination) {
+        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+            copy_and_remove_rollout(source, destination)
+        }
+        result => result,
+    }
+}
+
+fn copy_and_remove_rollout(source: &Path, destination: &Path) -> io::Result<()> {
+    let mut input = File::open(source)?;
+    let metadata = input.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a rollout file",
+        ));
+    }
+    let parent = destination.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "missing destination directory")
+    })?;
+    // A crash after publishing the copy can leave both files. Only an identical
+    // regular file can be reused, and a different destination is never replaced.
+    let published = match std::fs::symlink_metadata(destination) {
+        Ok(existing) => {
+            if !existing.is_file()
+                || existing.len() != metadata.len()
+                || !rollout_bytes_match(&mut input, &mut File::open(destination)?, metadata.len())?
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination contains a different rollout",
+                ));
+            }
+            false
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut staging = tempfile::NamedTempFile::new_in(parent)?;
+            io::copy(&mut input, &mut staging)?;
+            staging.as_file().set_permissions(metadata.permissions())?;
+            staging.as_file().set_times(
+                FileTimes::new()
+                    .set_accessed(metadata.accessed()?)
+                    .set_modified(metadata.modified()?),
+            )?;
+            staging.as_file().sync_all()?;
+            staging
+                .persist_noclobber(destination)
+                .map_err(|err| err.error)?;
+            true
+        }
+        Err(err) => return Err(err),
+    };
+
+    // Make the destination durable before removing the only source copy.
+    drop(input);
+    let result = sync_rollout_directory(parent).and_then(|()| std::fs::remove_file(source));
+    if let Err(err) = result {
+        if published && let Err(cleanup_err) = std::fs::remove_file(destination) {
+            tracing::warn!(%cleanup_err, "failed to clean up a copied rollout after a move error");
+        }
+        return Err(err);
+    }
+    if let Some(parent) = source.parent()
+        && let Err(err) = sync_rollout_directory(parent)
+    {
+        tracing::warn!(%err, "failed to sync source directory after removing a copied rollout");
+    }
+    Ok(())
+}
+
+fn rollout_bytes_match(left: &mut File, right: &mut File, mut len: u64) -> io::Result<bool> {
+    let mut left_chunk = [0; 64 * 1024];
+    let mut right_chunk = [0; 64 * 1024];
+    while len > 0 {
+        let size = usize::try_from(len.min(left_chunk.len() as u64)).map_err(io::Error::other)?;
+        left.read_exact(&mut left_chunk[..size])?;
+        right.read_exact(&mut right_chunk[..size])?;
+        if left_chunk[..size] != right_chunk[..size] {
+            return Ok(false);
+        }
+        len -= size as u64;
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn sync_rollout_directory(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_rollout_directory(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+pub(super) fn restore_rollout_moves(moves: &[(PathBuf, PathBuf)]) -> io::Result<()> {
     for (source, destination) in moves.iter().rev() {
-        std::fs::rename(destination, source)?;
+        move_rollout(destination, source)?;
     }
     Ok(())
 }
@@ -126,15 +225,10 @@ pub(super) fn stored_thread_from_rollout_item(
     let updated_at = parse_rfc3339(item.updated_at.as_deref()).unwrap_or(created_at);
     let recency_at = parse_rfc3339(item.recency_at.as_deref()).unwrap_or(updated_at);
     let archived_at = archived.then_some(updated_at);
-    let git_info = git_info_from_parts(
-        item.git_sha.clone(),
-        item.git_branch.clone(),
-        item.git_origin_url.clone(),
-    );
+    let git_info = git_info_from_parts(item.git_sha, item.git_branch, item.git_origin_url);
     let source = item.source.unwrap_or(SessionSource::Unknown);
     let preview = item
         .preview
-        .clone()
         .or_else(|| item.first_user_message.clone())
         .unwrap_or_default();
     let rollout_path = codex_rollout::plain_rollout_path(item.path.as_path());

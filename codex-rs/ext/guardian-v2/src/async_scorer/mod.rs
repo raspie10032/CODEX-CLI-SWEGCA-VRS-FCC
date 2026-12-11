@@ -9,6 +9,7 @@ mod decisions;
 mod extension;
 mod metrics;
 mod observation;
+mod probe_shadow;
 mod request;
 mod sampler;
 mod score;

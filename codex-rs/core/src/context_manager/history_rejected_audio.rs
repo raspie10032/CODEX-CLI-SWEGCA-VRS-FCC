@@ -7,6 +7,7 @@ use std::time::Duration;
 use codex_attachment_store::AttachmentStore;
 use codex_history::AcceptedFileAudio;
 use codex_history::ResponseItemEnvelope;
+use codex_protocol::error::AudioInputErrorKind;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::AudioReference;
 use codex_protocol::models::ContentItem;
@@ -156,8 +157,12 @@ impl SubmittedFileAudio {
         let index = self.candidate?;
         let unique_file = self.file_ids.len() == 1;
         let attributable = match error {
-            CodexErrorDetails::InvalidAudioInput { per_recording, .. } => {
-                !self.has_competing_audio && (unique_file || *per_recording)
+            CodexErrorDetails::InvalidAudioInput { kind, .. } => {
+                !self.has_competing_audio
+                    && matches!(
+                        kind,
+                        AudioInputErrorKind::Recording | AudioInputErrorKind::RecordingTooLong
+                    )
             }
             _ => unique_file && !self.has_competing_file && is_unknown_file_error(error),
         };
@@ -255,8 +260,32 @@ pub(super) fn project_file_audio(
                 retain_aligned(sources, &keep);
             }
         }
-        role != "user" || !content.is_empty()
+        if role == "user" && content.is_empty() {
+            return false;
+        }
+        retain_referenced_audio_transcripts(envelope);
+        true
     });
+}
+
+/// Keep persisted transcripts and omission markers paired with the audio that remains.
+pub(crate) fn retain_referenced_audio_transcripts(envelope: &mut ResponseItemEnvelope) {
+    if let Some(metadata) = &mut envelope.metadata
+        && (!metadata.file_audio_transcripts.is_empty()
+            || !metadata.omitted_tool_audio_transcripts.is_empty())
+    {
+        let file_ids = envelope
+            .item
+            .file_audio_ids()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        metadata
+            .file_audio_transcripts
+            .retain(|file_id, _| file_ids.contains(file_id.as_str()));
+        metadata
+            .omitted_tool_audio_transcripts
+            .retain(|file_id| file_ids.contains(file_id.as_str()));
+    }
 }
 
 fn retain_aligned<T>(items: &mut Vec<T>, keep: &[bool]) {

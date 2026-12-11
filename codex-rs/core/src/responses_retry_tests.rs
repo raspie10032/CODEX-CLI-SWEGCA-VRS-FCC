@@ -1,20 +1,66 @@
 use super::ResponsesStreamRequest;
 use super::ResponsesStreamRetryState;
 use super::handle_response_stream_error;
+use super::is_server_delay_error;
 use super::log_retry;
 use crate::realtime_history::RealtimeHistoryState;
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
 use codex_http_client::RetryAfter;
 use codex_protocol::error::CodexErr;
+use codex_protocol::error::RetryLimitReachedError;
+use codex_protocol::error::UnexpectedResponseError;
+use http::StatusCode;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing_test::internal::MockWriter;
 
+/// 429 와 overloaded 응답은 기다리지 않고 바로 「서버 응답 지연」 오류로 끝난다.
+#[tokio::test(start_paused = true)]
+async fn rate_limit_ends_turn_immediately_with_server_delay_error() {
+    let (session, turn_context) = make_session_and_context().await;
+    let step_context = StepContext::for_test(Arc::new(turn_context));
+    let mut client_session = session.services.model_client.new_session();
+    let deadline = RetryAfter::from_delay(Duration::from_secs(240)).expect("valid deadline");
+    let errors = [
+        CodexErr::RetryLimit(RetryLimitReachedError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            request_id: None,
+        })
+        .with_retry_after(deadline),
+        CodexErr::ServerOverloaded.with_retry_after(deadline),
+    ];
+    for err in errors {
+        let mut retry_state = ResponsesStreamRetryState::default();
+        let started = Instant::now();
+        let result = handle_response_stream_error(
+            &mut retry_state,
+            err,
+            &mut client_session,
+            &session,
+            &step_context,
+            ResponsesStreamRequest::Sampling,
+        )
+        .await;
+        let err = result.expect_err("429 must not be retried");
+        assert!(err.to_string().contains("서버 응답 지연"));
+        assert_eq!(retry_state.retries, 0);
+        assert_eq!(Instant::now(), started, "must not wait for Retry-After");
+    }
+    assert!(!is_server_delay_error(&CodexErr::InternalServerError));
+    assert!(!is_server_delay_error(&CodexErr::RetryLimit(
+        RetryLimitReachedError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            request_id: None,
+        }
+    )));
+}
+
+#[test_case::test_case(ResponsesStreamRequest::Sampling; "sampling")]
 #[tokio::test]
-async fn sampling_retry_logs_stream_error_context() {
+async fn retry_logs_context_without_provider_details(request: ResponsesStreamRequest) {
     let (_session, turn_context) = make_session_and_context().await;
     let buffer: &'static std::sync::Mutex<Vec<u8>> =
         Box::leak(Box::new(std::sync::Mutex::new(Vec::new())));
@@ -25,10 +71,20 @@ async fn sampling_retry_logs_stream_error_context() {
         .finish();
     let _subscriber_guard = tracing::subscriber::set_default(subscriber);
 
+    let err = CodexErr::UnexpectedStatus(UnexpectedResponseError {
+        status: StatusCode::BAD_GATEWAY,
+        body: "private response body".into(),
+        user_message: None,
+        url: Some("https://provider.test/responses?api_key=private-key".into()),
+        cf_ray: None,
+        request_id: None,
+        identity_authorization_error: None,
+        identity_error_code: None,
+    });
     log_retry(
-        ResponsesStreamRequest::Sampling,
+        request,
         &turn_context,
-        &CodexErr::Stream("websocket closed by server before response.completed".to_string()),
+        &err,
         /*retries*/ 2,
         /*max_retries*/ 5,
         Duration::from_secs(1),
@@ -41,13 +97,15 @@ async fn sampling_retry_logs_stream_error_context() {
             .clone(),
     )
     .expect("retry log should be valid utf-8");
-    assert!(logs.contains("stream disconnected - retrying sampling request"));
+    assert!(logs.contains(&format!("request={request:?}")));
     assert!(logs.contains(&format!("turn_id={}", turn_context.sub_id)));
     assert!(logs.contains("retries=2"));
     assert!(logs.contains("max_retries=5"));
-    assert!(logs.contains(
-        "sampling_error=stream disconnected before completion: websocket closed by server before response.completed"
-    ));
+    assert!(logs.contains("delay=1s"));
+    assert!(logs.contains("error_kind=\"unexpected_status\""));
+    assert!(logs.contains("http_status_code=502"));
+    assert!(!logs.contains("private-key"));
+    assert!(!logs.contains("private response body"));
 }
 
 /// Time spent reporting a retry must count toward the server's original deadline.
@@ -75,7 +133,6 @@ async fn stream_retry_preserves_deadline_across_delayed_notification() {
     let history_guard = session.realtime_history.as_ref().unwrap().lock().await;
     let retry = handle_response_stream_error(
         &mut retry_state,
-        /*max_retries*/ 2,
         CodexErr::InternalServerError.with_retry_after(advice),
         &mut client_session,
         &session,

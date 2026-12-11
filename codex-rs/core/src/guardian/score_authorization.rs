@@ -4,7 +4,7 @@
 use crate::CodexThread;
 use crate::GuardianAuthorizationVersion;
 use crate::context::GuardianReviewEvidence;
-use codex_protocol::error::Result as CodexResult;
+use codex_protocol::error::Result;
 
 /// Authorization and policy captured for a score; consumers must revalidate before approval.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,27 +21,25 @@ pub struct ScoreAuthorization {
 
 impl ScoreAuthorization {
     /// Checks the captured authorization against the live thread.
-    pub async fn is_current(&self, thread: &CodexThread) -> CodexResult<bool> {
-        Ok(self == &Self::current(thread, &self.permissions).await?)
+    pub async fn is_current(&self, thread: &CodexThread) -> Result<bool> {
+        Self::current(thread, &self.permissions)
+            .await
+            .map(|current| self == &current)
     }
 
     /// Captures the thread authorization and policy for the supplied permission evidence.
     pub async fn current(
         thread: &CodexThread,
         permissions: &codex_guardian_context::PermissionContext,
-    ) -> CodexResult<Self> {
+    ) -> Result<Self> {
         Self::for_session(&thread.session, permissions).await
     }
 
     pub(crate) async fn for_session(
         session: &crate::session::session::Session,
         permissions: &codex_guardian_context::PermissionContext,
-    ) -> CodexResult<Self> {
-        let root = session
-            .services
-            .agent_control
-            .get_guardian_package(session.thread_id)
-            .await?;
+    ) -> Result<Self> {
+        let root = session.guardian_root_snapshot().await?;
         let history = session.conversation_history_snapshot().await?;
         let local = session
             .services

@@ -7,6 +7,7 @@ use app_test_support::TestAppServer;
 use app_test_support::create_mock_responses_server_repeating_assistant;
 use app_test_support::to_response;
 use app_test_support::write_chatgpt_auth;
+use codex_app_server_protocol::ApprovalsReviewer;
 use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ConfigWarningNotification;
@@ -503,6 +504,64 @@ async fn thread_start_provider_model_fallback_ignores_dynamic_catalog() -> Resul
 }
 
 #[tokio::test]
+async fn thread_start_defaults_to_manual_review_and_respects_auto_review_override() -> Result<()> {
+    let mut server = TestAppServer::builder()
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+    let params = ThreadStartParams {
+        permissions: Some(":workspace".to_string()),
+        ..Default::default()
+    };
+    let default = server.start_thread(params.clone()).await?;
+    let auto_review = server
+        .start_thread(ThreadStartParams {
+            approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
+            ..params
+        })
+        .await?;
+    assert_eq!(
+        (default.approvals_reviewer, auto_review.approvals_reviewer),
+        (ApprovalsReviewer::User, ApprovalsReviewer::AutoReview)
+    );
+    assert_eq!(default.approval_policy, auto_review.approval_policy);
+    assert_eq!(default.sandbox, auto_review.sandbox);
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_start_defaults_to_manual_review_without_writable_workspace_roots() -> Result<()> {
+    let mut server = TestAppServer::builder()
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+    let profile = json!({ "filesystem": { ":root": "read", ":workspace_roots": "write" } });
+    // An explicit test environment would supply its own workspace roots.
+    let response: ThreadStartResponse = server
+        .request(|request_id| ClientRequest::ThreadStart {
+            request_id,
+            params: ThreadStartParams {
+                config: Some([("permissions".into(), json!({ "dev": profile }))].into()),
+                permissions: Some("dev".into()),
+                runtime_workspace_roots: Some(Vec::new()),
+                ..Default::default()
+            },
+        })
+        .await?;
+
+    assert_eq!(
+        (response.sandbox, response.approvals_reviewer),
+        (
+            codex_app_server_protocol::SandboxPolicy::ReadOnly {
+                network_access: false,
+            },
+            ApprovalsReviewer::User,
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn thread_start_creates_thread_and_emits_started() -> Result<()> {
     // Provide a mock server and config so model wiring is valid.
     let server = create_mock_responses_server_repeating_assistant("Done").await;
@@ -712,10 +771,26 @@ async fn thread_start_accepts_absolute_runtime_workspace_roots() -> Result<()> {
         .build_initialized()
         .await?;
 
+    let invalid_id = mcp
+        .send_thread_start_request(ThreadStartParams {
+            runtime_workspace_roots: Some(vec![
+                codex_utils_path_uri::LegacyAppPathString::from_string("relative"),
+            ]),
+            ..Default::default()
+        })
+        .await?;
+    let invalid = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(invalid_id)),
+    )
+    .await??;
+    assert_eq!(invalid.error.code, INVALID_REQUEST_ERROR_CODE);
+    assert!(invalid.error.message.contains("runtimeWorkspaceRoots"));
+
     let req_id = mcp
         .send_thread_start_request(ThreadStartParams {
             cwd: Some(cwd.to_string_lossy().to_string()),
-            runtime_workspace_roots: Some(vec![extra_root.abs()]),
+            runtime_workspace_roots: Some(vec![extra_root.abs().into()]),
             sandbox: Some(SandboxMode::WorkspaceWrite),
             ..Default::default()
         })
@@ -728,8 +803,8 @@ async fn thread_start_accepts_absolute_runtime_workspace_roots() -> Result<()> {
         ..
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(req_id)).await??;
 
-    assert_eq!(response_cwd, cwd.abs());
-    assert_eq!(runtime_workspace_roots, vec![extra_root.abs()]);
+    assert_eq!(response_cwd, cwd.abs().into());
+    assert_eq!(runtime_workspace_roots, vec![extra_root.abs().into()]);
     #[cfg(windows)]
     let _ = sandbox;
     #[cfg(not(windows))]
@@ -738,7 +813,7 @@ async fn thread_start_accepts_absolute_runtime_workspace_roots() -> Result<()> {
             panic!("expected workspace-write sandbox");
         };
         assert!(
-            writable_roots.contains(&extra_root.abs().canonicalize()?),
+            writable_roots.contains(&extra_root.abs().canonicalize()?.into()),
             "legacy sandbox projection should include the runtime workspace root"
         );
     }
@@ -749,7 +824,7 @@ async fn thread_start_accepts_absolute_runtime_workspace_roots() -> Result<()> {
     environment.runtime_workspace_roots = Some(vec![environment_root.abs().into()]);
     let req_id = mcp
         .send_thread_start_request(ThreadStartParams {
-            runtime_workspace_roots: Some(vec![extra_root.abs()]),
+            runtime_workspace_roots: Some(vec![extra_root.abs().into()]),
             environments: Some(vec![environment]),
             sandbox: Some(SandboxMode::WorkspaceWrite),
             ..Default::default()
@@ -760,7 +835,7 @@ async fn thread_start_accepts_absolute_runtime_workspace_roots() -> Result<()> {
         sandbox,
         ..
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(req_id)).await??;
-    assert_eq!(runtime_workspace_roots, vec![environment_root.abs()]);
+    assert_eq!(runtime_workspace_roots, vec![environment_root.abs().into()]);
     #[cfg(windows)]
     let _ = sandbox;
     #[cfg(not(windows))]
@@ -769,7 +844,7 @@ async fn thread_start_accepts_absolute_runtime_workspace_roots() -> Result<()> {
             panic!("expected workspace-write sandbox");
         };
         assert!(
-            writable_roots.contains(&environment_root.abs().canonicalize()?),
+            writable_roots.contains(&environment_root.abs().canonicalize()?.into()),
             "legacy sandbox projection should include the environment workspace root"
         );
     }
@@ -809,7 +884,7 @@ async fn thread_start_excludes_profile_workspace_roots_from_runtime_workspace_ro
 
     assert_eq!(
         runtime_workspace_roots,
-        vec![cwd.path().to_path_buf().abs()]
+        vec![cwd.path().to_path_buf().abs().into()]
     );
 
     Ok(())
@@ -1506,6 +1581,7 @@ async fn thread_start_emits_mcp_server_status_updated_notifications() -> Result<
             name: "optional_broken".to_string(),
             environment_id: None,
             status: McpServerStartupState::Starting,
+            duration_ms: None,
             error: None,
             failure_reason: None,
         }
@@ -1540,6 +1616,7 @@ async fn thread_start_emits_mcp_server_status_updated_notifications() -> Result<
     assert_eq!(failed.thread_id, Some(start_response.thread.id));
     assert_eq!(failed.name, "optional_broken");
     assert_eq!(failed.status, McpServerStartupState::Failed);
+    assert!(failed.duration_ms.is_some());
     assert_eq!(failed.failure_reason, None);
     assert!(
         failed
@@ -1647,6 +1724,8 @@ async fn config_requests_surface_cloud_config_bundle_load_errors(
     let refresh_token_url = format!("{}/oauth/token", server.uri());
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
+        // Startup falls back to defaults after the 401 and ignores config.toml.
+        .with_args(&["-c", &format!("chatgpt_base_url={chatgpt_base_url:?}")])
         .with_env_overrides(&[
             ("OPENAI_API_KEY", None),
             (
@@ -1817,6 +1896,7 @@ required = true
         .request(|request_id| ClientRequest::McpServerStatusList {
             request_id,
             params: ListMcpServerStatusParams {
+                connector_id: None,
                 environment_id: None,
                 server_name: None,
                 cursor: None,
