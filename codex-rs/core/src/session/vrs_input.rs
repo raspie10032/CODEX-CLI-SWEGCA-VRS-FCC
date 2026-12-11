@@ -67,10 +67,19 @@ pub(crate) fn vrs_error_to_codex(error: VrsError) -> CodexErr {
 }
 
 /// `A(S_t, thread)`: the response items to send to the model for `sess`.
+///
+/// Without a request budget the assembly uses the input limit of the session's selected model
+/// (V117-06). The store's process default never governs an assembly: a request budget is that
+/// limit minus the request overhead, so whenever the request assembly fits, this one fits too.
 pub(crate) async fn vrs_input(
     sess: &Session,
     budget: Option<u64>,
 ) -> Result<Vec<ResponseItem>, VrsError> {
+    let budget = match budget {
+        Some(budget) => budget,
+        None => session_input_limit(sess).await,
+    };
+    let budget = Some(budget);
     let thread_id = sess.thread_id.to_string();
     let started = Instant::now();
     let result: Result<(Vec<ResponseItem>, u64), VrsError> = async {
@@ -291,6 +300,24 @@ pub(crate) async fn check_prompt_window(
         return Err(CodexErr::ContextWindowExceeded);
     }
     Ok(())
+}
+
+/// The input limit of the session's selected model under the session's configured window.
+async fn session_input_limit(sess: &Session) -> u64 {
+    let (settings, overrides, configured_window) = {
+        let state = sess.state.lock().await;
+        let configuration = &state.session_configuration;
+        (
+            Arc::clone(&configuration.step_settings),
+            configuration.model_info_overrides.clone(),
+            configuration.original_config_do_not_use.model_context_window,
+        )
+    };
+    let model = settings
+        .resolve_model_info(sess.services.models_manager.as_ref(), &overrides)
+        .await;
+    let limit = codex_guardian_context::effective_input_token_limit(&model, configured_window);
+    u64::try_from(limit).unwrap_or(u64::MAX)
 }
 
 fn request_input_limit(step: &StepContext) -> usize {
@@ -764,6 +791,44 @@ mod tests {
         .expect_err("incomplete store must not produce a prompt");
         assert!(error.to_string().contains("injected insert failure"));
         assert!(error.to_string().contains("reopen the session"));
+    }
+
+    #[tokio::test]
+    async fn assembly_without_request_budget_uses_the_session_window() {
+        use codex_history::RolloutItem;
+        use codex_protocol::models::ResponseItem;
+        use std::sync::Arc;
+
+        let (session, _turn) = crate::session::tests::make_session_and_context().await;
+        // About 8,000 estimated tokens of required direct user input: above a 4,096 window,
+        // far below the store's process default of 258,400.
+        let item = serde_json::from_value::<ResponseItem>(json!({
+            "type": "message", "role": "user", "content": [{
+                "type": "input_text", "text": "required direct user input ".repeat(1200)
+            }]
+        }))
+        .unwrap();
+        session
+            .insert_ephemeral_vrs_lines(&[RolloutItem::ResponseItem(item.into())])
+            .await
+            .unwrap();
+
+        // The default test model window admits it.
+        assert!(super::vrs_input(&session, None).await.is_ok());
+
+        // Expected by hand: limit = min(4,096, 272,000) * 95 / 100 = 3,891 < 8,000.
+        {
+            let mut state = session.state.lock().await;
+            let mut config = (*state.session_configuration.original_config_do_not_use).clone();
+            config.model_context_window = Some(4_096);
+            state.session_configuration.original_config_do_not_use = Arc::new(config);
+        }
+        assert_eq!(super::session_input_limit(&session).await, 3_891);
+        assert!(matches!(
+            super::vrs_input(&session, None).await,
+            Err(codex_vrs::VrsError::OverWindow)
+        ));
+        assert!(session.vrs_history().await.is_err());
     }
 
     fn set_window(
