@@ -74,8 +74,9 @@ use codex_protocol::protocol::TokenUsageInfo;
 use codex_protocol::protocol::TurnContextItem;
 use codex_protocol::protocol::WorldStateItem;
 use codex_thread_context_ids::ThreadContextIds;
+use codex_utils_audio::estimate_inline_audio_context_tokens;
+use codex_utils_audio::estimate_inline_audio_context_tokens_without_cache;
 use codex_utils_audio::estimate_tool_audio_tokens;
-use codex_utils_audio::estimate_tool_audio_tokens_without_cache;
 use codex_utils_cache::BlockingLruCache;
 use codex_utils_cache::sha1_digest;
 use codex_utils_output_truncation::TruncationPolicy;
@@ -1913,15 +1914,14 @@ fn estimate_audio_reference_bytes(
     audio_durations: &FileAudioDurations,
     cache: MediaEstimateCache,
 ) -> i64 {
-    let tokens = match cache {
-        MediaEstimateCache::Use => match audio {
-            AudioReference::Inline { .. } => estimate_tool_audio_tokens(audio),
-            AudioReference::File { file_id } => audio_durations.tokens(file_id),
+    let tokens = match audio {
+        AudioReference::Inline { audio_url } => match cache {
+            MediaEstimateCache::Use => estimate_inline_audio_context_tokens(audio_url),
+            MediaEstimateCache::Bypass => {
+                estimate_inline_audio_context_tokens_without_cache(audio_url)
+            }
         },
-        MediaEstimateCache::Bypass => match audio {
-            AudioReference::Inline { .. } => estimate_tool_audio_tokens_without_cache(audio),
-            AudioReference::File { file_id } => audio_durations.tokens(file_id),
-        },
+        AudioReference::File { file_id } => audio_durations.tokens(file_id),
     };
     i64::try_from(approx_bytes_for_tokens(tokens)).unwrap_or(i64::MAX)
 }
