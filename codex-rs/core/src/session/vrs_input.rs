@@ -107,11 +107,7 @@ pub(crate) async fn vrs_input(
         Ok((items, tokens, req_tokens, over)) => {
             info!(
                 items = items.len(),
-                tokens,
-                req_tokens,
-                over,
-                elapsed_us,
-                "vrs_assembled"
+                tokens, req_tokens, over, elapsed_us, "vrs_assembled"
             );
             receipt(
                 &thread_id,
@@ -829,9 +825,8 @@ mod tests {
         let large = super::vrs_history_for_path_with_limit(&path, Some(272_000))
             .await
             .expect("required input under the limit is assembled");
-        let items = |h: &crate::context_manager::ContextManager| {
-            h.raw_items().cloned().collect::<Vec<_>>()
-        };
+        let items =
+            |h: &crate::context_manager::ContextManager| h.raw_items().cloned().collect::<Vec<_>>();
         assert_eq!(items(&small), items(&plain));
         assert_eq!(items(&large), items(&plain));
         assert_eq!(items(&small).len(), 1);
