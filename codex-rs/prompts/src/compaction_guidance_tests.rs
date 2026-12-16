@@ -133,6 +133,7 @@ fn bundled_catalog_loses_exactly_the_listed_sentences() {
     assert_eq!(
         templates_with_compaction,
         [
+            "gpt-6.3-astra",
             "gpt-6.2-sol",
             "gpt-6.2-astra",
             "gpt-6-astra",
