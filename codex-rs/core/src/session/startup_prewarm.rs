@@ -436,7 +436,6 @@ async fn schedule_startup_prewarm_inner(
             .current_window_uses_incremental_tools(&step_context)
             .await,
     );
-    super::vrs_input::check_prompt_window(&session, &step_context, &startup_prompt).await?;
     startup_turn_context.session_telemetry.record_startup_phase(
         "startup_prewarm_build_prompt",
         build_prompt_started_at.elapsed(),

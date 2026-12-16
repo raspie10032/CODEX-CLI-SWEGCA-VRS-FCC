@@ -1684,7 +1684,6 @@ async fn run_sampling_request(
             )
             .await?;
         }
-        super::vrs_input::check_prompt_window(&sess, &step_context, &prompt).await?;
         if first_attempt && turn_context.config.notify.is_some() {
             notify_messages = legacy_notify_input_messages(&prompt.input);
         }

@@ -2100,7 +2100,8 @@ struct Asm {
   uint64_t tokens = 0;
   bool c3 = false, c3_undecidable = false, c3_na = false;  // C3': every user utterance with theta <= t is in  // c3_na: no user message with theta <= t yet
   std::vector<std::pair<uint32_t, int>> mem;  // synapse: the chosen memory elements (y, part), density order (L2 v9 E2-12)
-  bool overflow = false;                      // L2 v13 E2-22: the required present input does not fit in B
+  bool overflow = false;                      // §17 V119-W: the required input's estimate is over B (a receipt mark; never a refusal)
+  uint64_t req_tok = 0;                       // §17 V119-W: the estimate of the required input (P, I, N3), taken whole
   std::vector<Need> cand;                     // measurement only (eval dump): the whole need list in its order
   std::vector<std::array<int64_t, 4>> keyed;  // measurement only (r3 §6.3): every keyed element and its decision
   uint64_t mem_tok = 0, present_tok = 0;      // m_s, and the present-input share
@@ -2389,10 +2390,10 @@ struct Ctx {
         A.i_n = uint32_t(I.size()); for (uint32_t m : I) A.i_tok += S.it[m].tok;
         P.insert(P.end(), I.begin(), I.end());
       }
-      used += take_prefix(P, t, B, taken);
+      // §17 V119-W D-W2: the required input is taken whole (E2-22: never cut); B only bounds the optional part.
+      // Whether the request fits the window is the server's answer (D-W1), never this estimate.
+      used += take_prefix(P, t, UINT64_MAX, taken);
       A.present_tok = used;
-      for (uint32_t m : P) if (!taken.count(m)) { A.overflow = true; break; }
-      if (A.overflow) { A.tokens = used; A.ids.clear(); return A; }  // E2-22: never a silently cut present input
       std::vector<uint64_t> Q0;
       const uint64_t th0 = open ? std::max<uint64_t>(sn.th0, Mb.back()) : t;  // D16
       if (open && sn.tq1 && t >= sn.tq1) Q0 = sn.q1;  // R04 (L3 v18 fix): Q₁, not the text accumulated by t
@@ -2431,10 +2432,10 @@ struct Ctx {
         for (uint32_t y : n3v) { uint64_t c = 0; for (uint32_t z : vi_part(S, y, 1)) { N3.push_back(z); if (!taken.count(z)) c += S.it[z].tok; } A.mem.push_back({y, 1}); A.mem_tok += c; A.n3_ans++;
           for (uint32_t z : vi_part(S, y, 0)) if (S.it[z].fwd) N3.push_back(z); }
         const uint64_t u0 = used;
-        used += take_prefix(N3, t, B - used, taken);
+        used += take_prefix(N3, t, UINT64_MAX, taken);  // §17 V119-W: whole, like P
         A.n3_tok = used - u0;
-        for (uint32_t m : N3) if (!taken.count(m)) { A.overflow = true; break; }
-        if (A.overflow) { A.tokens = used; A.ids.clear(); canon_mem(A); return A; }  // E2-22
+        A.req_tok = used;
+        A.overflow = used > B;  // then N_far below stops at its first element: Opt = empty
       }
       // L1 v27 D5¹¹ N_far: for each rare cue h of the present that no near turn covers (Y(h) ∩ T₃ = ∅), the approved content
       // elements (D5¹⁰ (i)-(iii)) on Y(h) of largest sigma, all ties; the union over h, no greedy cover (P29); B cuts by sigma
@@ -4139,7 +4140,6 @@ int assemble_impl(Store& S, const char* path, uint64_t B, char** json, size_t* j
   std::string out;
   int rc = 0;
   if (lemma) { out = "{\"ok\":false,\"error\":\"observer: lemma E violated\"}"; rc = -5; }
-  else if (A.overflow) { out = "{\"ok\":false,\"error\":\"required input over budget\"}"; rc = 2; }  // E2-22
   else {
     auto lines = fetch(S, A.ids);
     uint64_t cb = 0; uint32_t chg = 0, drp = 0;
@@ -4148,7 +4148,8 @@ int assemble_impl(Store& S, const char* path, uint64_t B, char** json, size_t* j
     bool first = true;
     for (size_t q = 0; q < lines.size(); q++) { if (lines[q].empty()) continue; if (!first) out += ','; first = false; out += payload_of(lines[q]); }
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-    out += "],\"tokens\":" + std::to_string(A.tokens) + ",\"us\":" + std::to_string((long long)us) + "}";
+    out += "],\"tokens\":" + std::to_string(A.tokens) + ",\"req_tokens\":" + std::to_string(A.req_tok) +
+           ",\"over\":" + (A.overflow ? "true" : "false") + ",\"us\":" + std::to_string((long long)us) + "}";
   }
   char* m = (char*)std::malloc(out.size() + 1);
   if (!m) return -4;

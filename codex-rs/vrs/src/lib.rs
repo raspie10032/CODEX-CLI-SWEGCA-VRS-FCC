@@ -47,6 +47,11 @@ impl std::error::Error for VrsError {}
 pub struct Assembled {
     pub items: Vec<serde_json::Value>,
     pub tokens: u64,
+    /// §17 V119-W: the estimate of the required input, which is always taken whole.
+    pub req_tokens: u64,
+    /// §17 V119-W: the required input's estimate is over the budget, so no optional input was
+    /// added. A receipt mark only: whether the request fits the window is the server's answer.
+    pub over: bool,
     pub micros: u64,
 }
 
@@ -372,6 +377,14 @@ fn parse_reply(bytes: &[u8]) -> Result<Assembled, VrsError> {
             .get("tokens")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0),
+        req_tokens: value
+            .get("req_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        over: value
+            .get("over")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         micros: value
             .get("us")
             .and_then(serde_json::Value::as_u64)
@@ -408,6 +421,12 @@ mod tests {
         assert_eq!(assembled.items.len(), 1);
         assert_eq!(assembled.tokens, 7);
         assert_eq!(assembled.micros, 12);
+        assert_eq!(assembled.req_tokens, 0);
+        assert!(!assembled.over);
+        let reply = br#"{"ok":true,"items":[{"type":"message"}],"tokens":9,"req_tokens":9,"over":true,"us":3}"#;
+        let assembled = parse_reply(reply).expect("reply parses");
+        assert_eq!(assembled.req_tokens, 9);
+        assert!(assembled.over);
     }
 
     #[test]

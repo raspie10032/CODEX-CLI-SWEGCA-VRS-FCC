@@ -31,7 +31,15 @@ use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 
 /// Appends one receipt line to `CODEX_VRS_LOG` when set (evidence independent of tracing setup).
-fn receipt(thread_id: &str, outcome: &str, items: usize, tokens: u64, elapsed_us: u128) {
+fn receipt(
+    thread_id: &str,
+    outcome: &str,
+    items: usize,
+    tokens: u64,
+    req_tokens: u64,
+    over: bool,
+    elapsed_us: u128,
+) {
     let Some(path) = std::env::var_os("CODEX_VRS_LOG") else {
         return;
     };
@@ -44,6 +52,8 @@ fn receipt(thread_id: &str, outcome: &str, items: usize, tokens: u64, elapsed_us
         "outcome": outcome,
         "items": items,
         "tokens": tokens,
+        "req_tokens": req_tokens,
+        "over": over,
         "us": elapsed_us as u64,
     });
     if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -84,33 +94,56 @@ pub(crate) async fn vrs_input(
     let budget = Some(budget);
     let thread_id = sess.thread_id.to_string();
     let started = Instant::now();
-    let result: Result<(Vec<ResponseItem>, u64), VrsError> = async {
-        let (items, tokens, cut) = assemble_for(sess, budget).await?;
+    let result: Result<(Vec<ResponseItem>, u64, u64, bool), VrsError> = async {
+        let (items, tokens, req_tokens, over, cut) = assemble_for(sess, budget).await?;
         // Only the private D4 cache receives concurrent records. Every model-bound caller
         // receives the exact assembly below, even when a newer refresh supersedes this one.
         sess.install_assembled_history(cut, items.clone()).await?;
-        Ok((items, tokens))
+        Ok((items, tokens, req_tokens, over))
     }
     .await;
     let elapsed_us = started.elapsed().as_micros();
     match &result {
-        Ok((items, tokens)) => {
-            info!(items = items.len(), tokens, elapsed_us, "vrs_assembled");
-            receipt(&thread_id, "assembled", items.len(), *tokens, elapsed_us);
+        Ok((items, tokens, req_tokens, over)) => {
+            info!(
+                items = items.len(),
+                tokens,
+                req_tokens,
+                over,
+                elapsed_us,
+                "vrs_assembled"
+            );
+            receipt(
+                &thread_id,
+                "assembled",
+                items.len(),
+                *tokens,
+                *req_tokens,
+                *over,
+                elapsed_us,
+            );
         }
         Err(err) => {
             warn!(error = %err, elapsed_us, "vrs assembly failed");
-            receipt(&thread_id, &format!("failed: {err}"), 0, 0, elapsed_us);
+            receipt(
+                &thread_id,
+                &format!("failed: {err}"),
+                0,
+                0,
+                0,
+                false,
+                elapsed_us,
+            );
         }
     }
-    let (items, _) = result?;
+    let (items, _, _, _) = result?;
     Ok(items)
 }
 
 async fn assemble_for(
     sess: &Session,
     budget: Option<u64>,
-) -> Result<(Vec<ResponseItem>, u64, crate::state::VrsCacheCut), VrsError> {
+) -> Result<(Vec<ResponseItem>, u64, u64, bool, crate::state::VrsCacheCut), VrsError> {
     let cut = sess
         .state
         .lock()
@@ -138,7 +171,13 @@ async fn assemble_for(
         }
     };
     let items = decode_assembled_items(assembled.items)?;
-    Ok((items, assembled.tokens, cut))
+    Ok((
+        items,
+        assembled.tokens,
+        assembled.req_tokens,
+        assembled.over,
+        cut,
+    ))
 }
 
 fn recording_unavailable(error: String) -> VrsError {
@@ -285,12 +324,11 @@ pub(crate) async fn vrs_prompt_input(
         base_instructions.clone(),
         incremental_tools,
     );
+    // §17 V119-W: B = max(1, L - estimate(F)) bounds only the optional input. The required input
+    // is always sent whole; whether the request fits the window is the server's answer (D-W1).
     let overhead = estimate_prompt_tokens(sess, step, &empty_prompt).await?;
     let maximum = request_input_limit(step);
-    let budget = maximum
-        .checked_sub(overhead)
-        .filter(|budget| *budget > 0)
-        .ok_or(CodexErr::ContextWindowExceeded)?;
+    let budget = maximum.saturating_sub(overhead).max(1);
     let items = vrs_input(sess, Some(budget as u64))
         .await
         .map_err(vrs_error_to_codex)?;
@@ -314,20 +352,6 @@ pub(crate) async fn vrs_prompt_input(
         sess.services.image_store.as_ref(),
     )
     .await)
-}
-
-/// Admission of the completed request, including normalized items and all request overhead.
-/// This uses the existing model-visible byte estimates, not a tokenizer-exact token count.
-/// It rejects overflow without dropping required evidence or retrying with a looser allowance.
-pub(crate) async fn check_prompt_window(
-    sess: &Session,
-    step: &StepContext,
-    prompt: &Prompt,
-) -> CodexResult<()> {
-    if estimate_prompt_tokens(sess, step, prompt).await? > request_input_limit(step) {
-        return Err(CodexErr::ContextWindowExceeded);
-    }
-    Ok(())
 }
 
 /// The input limit of the session's selected model under the session's configured window.
@@ -774,7 +798,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn path_history_with_limit_overflows_below_the_store_default() {
+    async fn path_history_with_limit_keeps_required_input_over_the_limit() {
         use codex_history::RolloutItem;
 
         // About 8,000 estimated tokens of required direct user input: above a 3,891 limit, far
@@ -794,16 +818,23 @@ mod tests {
         std::fs::write(&path, &line).expect("write rollout file");
         codex_vrs::insert(&path, 0, &line).expect("insert rollout line into VRS");
 
-        assert!(super::vrs_history_for_path(&path).await.is_ok());
-        assert!(matches!(
-            super::vrs_history_for_path_with_limit(&path, Some(3_891)).await,
-            Err(codex_vrs::VrsError::OverWindow)
-        ));
-        assert!(
-            super::vrs_history_for_path_with_limit(&path, Some(272_000))
-                .await
-                .is_ok()
-        );
+        let plain = super::vrs_history_for_path(&path)
+            .await
+            .expect("store default admits it");
+        // §17 D-W2: a limit under the required input's estimate never refuses or cuts it; the
+        // required input is sent whole and the window is the server's answer.
+        let small = super::vrs_history_for_path_with_limit(&path, Some(3_891))
+            .await
+            .expect("required input over the limit is still assembled");
+        let large = super::vrs_history_for_path_with_limit(&path, Some(272_000))
+            .await
+            .expect("required input under the limit is assembled");
+        let items = |h: &crate::context_manager::ContextManager| {
+            h.raw_items().cloned().collect::<Vec<_>>()
+        };
+        assert_eq!(items(&small), items(&plain));
+        assert_eq!(items(&large), items(&plain));
+        assert_eq!(items(&small).len(), 1);
     }
 
     #[tokio::test]
@@ -933,11 +964,12 @@ mod tests {
             state.session_configuration.original_config_do_not_use = Arc::new(config);
         }
         assert_eq!(super::session_input_limit(&session).await, 3_891);
-        assert!(matches!(
-            super::vrs_input(&session, None).await,
-            Err(codex_vrs::VrsError::OverWindow)
-        ));
-        assert!(session.vrs_history().await.is_err());
+        // §17 D-W2: the required input is over the 3,891 limit and is still assembled whole.
+        let items = super::vrs_input(&session, None)
+            .await
+            .expect("required input over the session limit is assembled");
+        assert_eq!(items.len(), 1);
+        assert!(session.vrs_history().await.is_ok());
     }
 
     fn set_window(
@@ -958,7 +990,6 @@ mod tests {
     #[tokio::test]
     async fn request_window_is_per_call_and_preserves_required_input() {
         use codex_history::RolloutItem;
-        use codex_protocol::error::CodexErrorDetails;
         use codex_protocol::models::BaseInstructions;
         use codex_protocol::models::ResponseItem;
         use std::sync::Arc;
@@ -996,11 +1027,14 @@ mod tests {
             )
             .await
         );
-        assert!(matches!(
-            super::vrs_prompt_input(&session, &small, &base).await,
-            Err(err) if matches!(err.details(), CodexErrorDetails::ContextWindowExceeded)
-        ));
-        // A rejected smaller model must not truncate the store or mutate another request's budget.
+        // §17 D-W1: a smaller window is the server's to judge; the required input goes whole.
+        assert_eq!(
+            super::vrs_prompt_input(&session, &small, &base)
+                .await
+                .unwrap(),
+            original
+        );
+        // A smaller model must not truncate the store or mutate another request's budget.
         assert_eq!(
             super::vrs_prompt_input(&session, &large, &base)
                 .await
@@ -1010,12 +1044,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_window_reserves_base_instructions_before_assembly() {
-        use codex_protocol::error::CodexErrorDetails;
+    async fn request_overhead_over_the_window_is_left_to_the_server() {
+        use codex_history::RolloutItem;
         use codex_protocol::models::BaseInstructions;
+        use codex_protocol::models::ResponseItem;
         use std::sync::Arc;
 
         let (session, turn) = crate::session::tests::make_session_and_context().await;
+        let item = serde_json::from_value::<ResponseItem>(json!({
+            "type": "message", "role": "user", "content": [{
+                "type": "input_text", "text": "required direct user input"
+            }]
+        }))
+        .unwrap();
+        session
+            .insert_ephemeral_vrs_lines(&[RolloutItem::ResponseItem(item.into())])
+            .await
+            .expect("publish required user input");
         let turn = Arc::new(turn);
         for lite in [false, true] {
             let mut step = crate::session::step_context::StepContext::for_test(Arc::clone(&turn));
@@ -1024,55 +1069,12 @@ mod tests {
                 text: "required instructions ".repeat(128),
                 provenance: None,
             };
-            // Even an empty S cannot make room for this fixed request overhead.
-            assert!(matches!(
-                super::vrs_prompt_input(&session, &step, &base).await,
-                Err(err) if matches!(err.details(), CodexErrorDetails::ContextWindowExceeded)
-            ));
-        }
-    }
-
-    #[tokio::test]
-    async fn final_admission_counts_tools_and_schema_in_both_wire_formats() {
-        use codex_protocol::error::CodexErrorDetails;
-        use std::sync::Arc;
-
-        let (session, turn) = crate::session::tests::make_session_and_context().await;
-        let turn = Arc::new(turn);
-        for lite in [false, true] {
-            let mut step = crate::session::step_context::StepContext::for_test(Arc::clone(&turn));
-            set_window(&mut step, 128, lite);
-            let mut prompt = crate::client_common::Prompt::default();
-            // This fixture measures tool/schema overhead from an actually empty prompt.
-            // Prompt::default() otherwise includes the full bundled base instructions.
-            prompt.base_instructions.text.clear();
-            super::check_prompt_window(&session, &step, &prompt)
+            // §17 D-W1: the fixed overhead's estimate is over the 128 window, and the request is
+            // still made: B = max(1, L - overhead) = 1 bounds only optional input (none here).
+            let items = super::vrs_prompt_input(&session, &step, &base)
                 .await
-                .unwrap();
-            prompt.tools = vec![codex_tools::ToolSpec::Function(
-                codex_tools::ResponsesApiTool {
-                    name: "large_tool".into(),
-                    description: "required tool description ".repeat(128),
-                    strict: false,
-                    defer_loading: None,
-                    parameters: serde_json::from_value(json!({"type": "object", "properties": {}}))
-                        .unwrap(),
-                    output_schema: None,
-                },
-            )]
-            .into();
-            assert!(matches!(
-                super::check_prompt_window(&session, &step, &prompt).await,
-                Err(err) if matches!(err.details(), CodexErrorDetails::ContextWindowExceeded)
-            ));
-            prompt.tools = Arc::default();
-            prompt.output_schema = Some(
-                json!({"type": "string", "description": "required output schema ".repeat(128)}),
-            );
-            assert!(matches!(
-                super::check_prompt_window(&session, &step, &prompt).await,
-                Err(err) if matches!(err.details(), CodexErrorDetails::ContextWindowExceeded)
-            ));
+                .expect("estimate over the window is not a refusal");
+            assert_eq!(items.len(), 1);
         }
     }
 }
