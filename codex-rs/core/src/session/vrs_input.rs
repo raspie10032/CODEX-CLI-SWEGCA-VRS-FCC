@@ -21,6 +21,7 @@ use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::InputModality;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::ThreadHistoryMode;
 use codex_vrs::VrsError;
 use tracing::info;
 use tracing::warn;
@@ -309,17 +310,11 @@ async fn durable_facts_for_path(
 pub(crate) async fn vrs_prompt_input(
     sess: &Session,
     step: &StepContext,
-    base_instructions: &BaseInstructions,
+    top_level_instructions: Option<&BaseInstructions>,
 ) -> CodexResult<Vec<ResponseItem>> {
     // Reserve instructions, tools and output schema in their actual wire representation.
     // In Responses Lite those fields become input items; the same estimator counts both forms.
-    let incremental_tools = sess.current_window_uses_incremental_tools(step).await;
-    let empty_prompt = super::turn::build_prompt(
-        Vec::new(),
-        step,
-        base_instructions.clone(),
-        incremental_tools,
-    );
+    let empty_prompt = super::turn::build_prompt(Vec::new(), step, top_level_instructions.cloned());
     // §17 V119-W: B = max(1, L - estimate(F)) bounds only the optional input. The required input
     // is always sent whole; whether the request fits the window is the server's answer (D-W1).
     let overhead = estimate_prompt_tokens(sess, step, &empty_prompt).await?;
@@ -562,20 +557,26 @@ impl Session {
         items: &[RolloutItem],
     ) -> Result<(), VrsError> {
         let history_mode = self.state.lock().await.session_configuration.history_mode;
-        let rollout = self
-            .ephemeral_vrs
-            .as_ref()
-            .ok_or_else(|| VrsError::Unavailable("thread has a rollout file".into()))?;
-        for item in items {
-            let Some(item) = codex_rollout::persisted_rollout_item(item, history_mode) else {
-                continue;
-            };
-            rollout.insert(item.as_ref()).map_err(|err| {
-                VrsError::Unavailable(format!("virtual rollout line failed: {err}"))
-            })?;
-        }
-        Ok(())
+        insert_virtual_lines(self.ephemeral_vrs.as_deref(), history_mode, items)
     }
+}
+
+pub(super) fn insert_virtual_lines(
+    rollout: Option<&codex_rollout::VirtualRollout>,
+    history_mode: ThreadHistoryMode,
+    items: &[RolloutItem],
+) -> Result<(), VrsError> {
+    let rollout =
+        rollout.ok_or_else(|| VrsError::Unavailable("thread has a rollout file".into()))?;
+    for item in items {
+        let Some(item) = codex_rollout::persisted_rollout_item(item, history_mode) else {
+            continue;
+        };
+        rollout
+            .insert(item.as_ref())
+            .map_err(|err| VrsError::Unavailable(format!("virtual rollout line failed: {err}")))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -760,7 +761,7 @@ mod tests {
         let mut encoded = Vec::new();
         let mut lines = Vec::new();
         for (ordinal, item) in items.iter().enumerate() {
-            let line = codex_rollout::encode_rollout_line(item, Some(ordinal as u64))
+            let line = codex_rollout::encode_rollout_item_line(item, Some(ordinal as u64))
                 .expect("encode rollout line")
                 .into_bytes();
             let offset = encoded.len() as u64;
@@ -807,10 +808,12 @@ mod tests {
         );
         let file = tempfile::NamedTempFile::new().expect("rollout file");
         let path = file.path().to_path_buf();
-        let line =
-            codex_rollout::encode_rollout_line(&RolloutItem::ResponseItem(item.into()), Some(0))
-                .expect("encode rollout line")
-                .into_bytes();
+        let line = codex_rollout::encode_rollout_item_line(
+            &RolloutItem::ResponseItem(item.into()),
+            Some(0),
+        )
+        .expect("encode rollout line")
+        .into_bytes();
         std::fs::write(&path, &line).expect("write rollout file");
         codex_vrs::insert(&path, 0, &line).expect("insert rollout line into VRS");
 
@@ -895,7 +898,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(ordinal, item)| {
-                codex_rollout::encode_rollout_line(item, Some(ordinal as u64))
+                codex_rollout::encode_rollout_item_line(item, Some(ordinal as u64))
                     .expect("encode rollout line")
             })
             .collect::<Vec<_>>()

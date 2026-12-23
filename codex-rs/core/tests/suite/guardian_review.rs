@@ -1,5 +1,8 @@
 #![cfg(not(target_os = "windows"))]
 
+#[path = "guardian_automation_metrics_tests.rs"]
+mod automation_metrics;
+
 use anyhow::Context;
 use anyhow::Result;
 use chrono::DateTime;
@@ -8,11 +11,13 @@ use chrono::Utc;
 use codex_config::types::McpServerConfig;
 use codex_config::types::OtelExporterKind;
 use codex_core::SleepFuture;
+use codex_core::SleepRequest;
 use codex_core::TimeProvider;
 use codex_core::TurnInputRequest;
 use codex_core::config::Config;
 use codex_core::config::Constrained;
 use codex_core::config::CurrentTimeReminderConfig;
+use codex_core::guardian_review::RecordedReviewMode;
 use codex_core::sandboxing::SandboxPermissions;
 use codex_core::windows_sandbox::WindowsSandboxLevelExt;
 use codex_extension_api::ExtensionRegistryBuilder;
@@ -32,6 +37,7 @@ use codex_otel::MetricsConfig;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::WindowsSandboxLevel;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::PermissionProfileSnapshot;
@@ -48,6 +54,7 @@ use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EnvironmentConfig;
 use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::SandboxPolicy;
@@ -134,7 +141,7 @@ impl TimeProvider for RecordingTimeProvider {
             .expect("test timestamp should be valid"))
     }
 
-    fn sleep(&self, _thread_id: ThreadId, _duration: Duration) -> SleepFuture<'_> {
+    fn sleep(&self, _: SleepRequest) -> SleepFuture<'_> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -309,6 +316,65 @@ async fn guardian_session_inherits_parent_http_fallback(
     );
     test.codex.shutdown_and_wait().await?;
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_guardian_does_not_inherit_actor_inline_catalog_with_same_provider_info()
+-> Result<()> {
+    skip_if_no_network!(Ok(()));
+    const MODEL: &str = "gpt-5.6-luna";
+    let server = wiremock::MockServer::start().await;
+    let mut actor_model = codex_models_manager::model_info::model_info_from_slug(MODEL);
+    actor_model.context_window = Some(11_000);
+    let mut guardian_model = actor_model.clone();
+    guardian_model.context_window = Some(73_000);
+    let catalog = mount_models_once(
+        &server,
+        ModelsResponse {
+            models: vec![guardian_model],
+        },
+    )
+    .await;
+    let url = format!("{}/v1/models", server.uri());
+    let test = test_codex()
+        .with_model(MODEL)
+        .with_config(move |config| {
+            config
+                .features
+                .enable(Feature::ApiKeyModelDiscovery)
+                .expect("enable discovery");
+            config.model_provider.model_catalog_url = Some(url.into());
+            config.model_catalog = Some(ModelsResponse {
+                models: vec![actor_model],
+            });
+            let info = config.model_provider.clone();
+            config.guardian_model_provider =
+                Some(Arc::new(codex_core::config::GuardianInferenceProvider {
+                    id: "host-guardian".to_owned(),
+                    info,
+                }));
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let guardian = test
+        .codex
+        .thread_extension_data()
+        .get::<codex_core::GuardianInferenceContext>()
+        .context("host Guardian route installed at thread start")?;
+    guardian
+        .models_manager
+        .ensure_initialized(guardian.http_client_factory.clone())
+        .await;
+    let model = guardian
+        .models_manager
+        .get_model_info(MODEL, &Default::default())
+        .await;
+    assert_eq!(
+        (model.origin, model.context_window, catalog.requests().len()),
+        (ModelOrigin::Provider, Some(73_000), 1),
+        "Guardian should use the provider catalog even when it shares the actor endpoint",
+    );
     Ok(())
 }
 
@@ -756,6 +822,7 @@ async fn guardian_session_prewarms_and_is_reused_for_first_review(
         .with_auth(auth)
         .with_config(move |config| {
             config.model_provider.base_url = Some(backend_base_url);
+            config.guardian_sync_elastic_budget = None;
             let rules_dir = config.codex_home.join("rules");
             fs::create_dir_all(&rules_dir).expect("create execution policy directory");
             let policy_justification = format!(
@@ -990,7 +1057,10 @@ async fn guardian_session_prewarms_and_is_reused_for_first_review(
     let guardian_context_windows = guardian_rollout
         .into_iter()
         .filter_map(|line| match line.item {
-            RolloutItem::EventMsg(EventMsg::TurnStarted(event)) => Some(event.model_context_window),
+            RolloutItem::EventMsg {
+                event: EventMsg::TurnStarted(event),
+                ..
+            } => Some(event.model_context_window),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -1043,9 +1113,10 @@ async fn guardian_node_repl_policy_follows_production_approval_path(
                 .as_mut()
                 .expect("reviewer model messages")
                 .auto_review = Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: None,
                 policy_template: None,
-                node_repl_policy: node_repl_policy.map(str::to_string),
+                node_repl_policy: node_repl_policy.map(Into::into),
                 rejection_instructions: None,
                 timeout_instructions: None,
             });
@@ -1058,9 +1129,10 @@ async fn guardian_node_repl_policy_follows_production_approval_path(
                 .as_mut()
                 .expect("acting model messages")
                 .auto_review = Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: None,
                 policy_template: None,
-                node_repl_policy: Some("Acting-model REPL policy.".to_string()),
+                node_repl_policy: Some("Acting-model REPL policy.".into()),
                 rejection_instructions: None,
                 timeout_instructions: None,
             });
@@ -1571,8 +1643,9 @@ async fn guardian_reviews_delayed_and_new_actions_after_catalog_refresh() -> Res
         .as_mut()
         .unwrap()
         .auto_review = Some(AutoReviewMessages {
-        policy: Some("refreshed policy".to_string()),
-        policy_template: Some("refreshed template: {{ tenant_policy_config }}".to_string()),
+        deny_threshold_basis_points: None,
+        policy: Some("refreshed policy".into()),
+        policy_template: Some("refreshed template: {{ tenant_policy_config }}".into()),
         node_repl_policy: None,
         rejection_instructions: None,
         timeout_instructions: None,
@@ -1799,6 +1872,7 @@ async fn guardian_session_is_reused_for_consecutive_tool_reviews_without_prewarm
         windows_sandbox_type: test.config.permissions.windows_sandbox_type,
         use_legacy_landlock: test.config.features.use_legacy_landlock(),
         exec_policy: None,
+        plugins: Default::default(),
         mcp_policy: None,
         network_policy: None,
         selected_capability_roots: Vec::new(),
@@ -1862,7 +1936,12 @@ async fn guardian_session_is_reused_for_consecutive_tool_reviews_without_prewarm
     let permission_section = [
         "\n>>> PARENT TURN PERMISSION CONTEXT START\n".to_string(),
         format!(
-            "The active permission profile for environment \"local\" denies reading these paths/globs. These are policy restrictions; do not approve escalation whose purpose is to read them.\n- path `{}`\n- glob `{}`\n",
+            "The active permission profile for environment \"local\" denies reading these \
+             paths/globs. These are policy restrictions; do not approve escalation whose purpose \
+             is to read them. Approval can grant read and write access across the rest of the \
+             filesystem, including repository metadata. The command stays sandboxed with the same \
+             read denials. A command can encounter a blocked read incidentally and still \
+             complete its intended operation.\n- path `{}`\n- glob `{}`\n",
             fs::canonicalize(&secret_file)?.display(),
             test.config.cwd.join("guardian-*.key").display(),
         ),
@@ -2185,10 +2264,11 @@ async fn guardian_denial_rejects_tool_call_with_rationale(
                 .as_mut()
                 .expect("reviewer model messages")
                 .auto_review = Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: None,
                 policy_template: None,
                 node_repl_policy: None,
-                rejection_instructions: Some("Reviewer-only rejection instructions.".to_string()),
+                rejection_instructions: Some("Reviewer-only rejection instructions.".into()),
                 timeout_instructions: None,
             });
         })
@@ -2199,10 +2279,11 @@ async fn guardian_denial_rejects_tool_call_with_rationale(
                 .as_mut()
                 .expect("acting model messages")
                 .auto_review = Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: None,
                 policy_template: None,
                 node_repl_policy: None,
-                rejection_instructions: rejection_instructions.map(str::to_string),
+                rejection_instructions: rejection_instructions.map(Into::into),
                 timeout_instructions: None,
             });
         })
@@ -2244,11 +2325,15 @@ async fn guardian_denial_rejects_tool_call_with_rationale(
         "sandbox_permissions": SandboxPermissions::RequireEscalated,
         "justification": "Exercise Guardian denial routing.",
     });
+    // This message exceeds the per-entry cap but fits in the transcript once shortened.
+    let prior_sentence = "Earlier investigation. ";
+    let prior_message = prior_sentence.repeat(2_000);
     let responses = mount_sse_sequence(
         &server,
         vec![
             sse(vec![
                 ev_response_created("resp-parent-tool-denied"),
+                ev_assistant_message("parent-investigation", &prior_message),
                 ev_function_call(
                     "exec-call-denied",
                     "exec_command",
@@ -2302,7 +2387,11 @@ async fn guardian_denial_rejects_tool_call_with_rationale(
             }),
         )
         .await?;
+    let mut review_id = None;
     wait_for_event(&test.codex, |event| {
+        if let EventMsg::GuardianAssessment(assessment) = event {
+            review_id = Some(assessment.id.clone());
+        }
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
@@ -2376,10 +2465,22 @@ async fn guardian_denial_rejects_tool_call_with_rationale(
                     if Some(text.as_str()) == record["decision"].as_str())
             }))
         }));
+        assert_eq!(record.get("reviewer_request_id"), Some(&Value::Null));
+        let transcript = guardian_request.message_input_texts("user").concat();
+        let (_, delivered) = transcript
+            .lines()
+            .filter_map(|line| line.split_once("] assistant: "))
+            .find(|(_, body)| body.starts_with(prior_sentence))
+            .expect("Guardian should receive the earlier assistant message");
+        assert!(delivered.len() < prior_message.len());
+        let removed = prior_message.len() - delivered.len();
         assert_eq!(
             json!({
+                "review_id": record["review_id"],
                 "reviewed_thread_id": record["reviewed_thread_id"],
                 "reviewer_thread_id": record["reviewer_thread_id"],
+                "reviewer_response_id": record["reviewer_response_id"],
+                "truncated": record["truncated"],
                 "status": record["status"],
                 "decision": serde_json::from_str::<serde_json::Value>(
                     record["decision"].as_str().expect("raw Guardian decision"),
@@ -2387,8 +2488,11 @@ async fn guardian_denial_rejects_tool_call_with_rationale(
                 "context_omitted": record["context_omitted"],
             }),
             json!({
+                "review_id": review_id.expect("Guardian assessment"),
                 "reviewed_thread_id": test.session_configured.thread_id,
                 "reviewer_thread_id": guardian_request.body_json()["client_metadata"]["thread_id"],
+                "reviewer_response_id": "resp-guardian-denied",
+                "truncated": {"per_item": {"transcript_messages": removed}, "holistic": {}},
                 "status": "denied",
                 "decision": {
                     "risk_level": "high",
@@ -2527,11 +2631,12 @@ async fn guardian_timeout_rejects_tool_call_with_acting_model_instructions(
                 .as_mut()
                 .expect("acting model messages")
                 .auto_review = Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: None,
                 policy_template: None,
                 node_repl_policy: None,
                 rejection_instructions: None,
-                timeout_instructions: timeout_instructions.map(str::to_string),
+                timeout_instructions: timeout_instructions.map(Into::into),
             });
         })
         .with_config(|config| {
@@ -3248,5 +3353,103 @@ text(await tools.exec_command({
     assert!(samples["gpt-5.4"] > 0.0);
     assert!(samples["gpt-5.2"] > 0.0);
     streaming.shutdown().await;
+    Ok(())
+}
+
+const SEND_MESSAGE_ARGS: &str = r#"{"target":"/root/missing","message":"Confirm receipt."}"#;
+
+#[test_case(MultiAgentVersion::V2, "send_message", SEND_MESSAGE_ARGS, true; "v2 send enabled")]
+#[test_case(MultiAgentVersion::V2, "send_message", SEND_MESSAGE_ARGS, false; "v2 send disabled")]
+#[test_case(MultiAgentVersion::V3, "stop_agent", r#"{"target":"/root/missing"}"#, true; "v3 stop enabled")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recorded_native_agent_review_requires_live_registration(
+    version: MultiAgentVersion,
+    name: &str,
+    arguments: &str,
+    enabled: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let recorder = Arc::new(RecordingToolLifecycleContributor::default());
+    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    extensions.tool_lifecycle_contributor(recorder.clone());
+    let test = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_model_info_override("gpt-5.5", move |model| {
+            model.multi_agent_version = Some(version);
+        })
+        .with_config(move |config| {
+            for feature in [Feature::Collab, Feature::MultiAgentV2] {
+                config
+                    .features
+                    .enable(feature)
+                    .expect("enable multi-agent tools");
+            }
+            config
+                .features
+                .set_enabled(Feature::GuardianNativeMultiAgentHistory, enabled)
+                .expect("set the native agent review flag");
+            config.multi_agent_v2.tool_namespace = Some("collaboration".to_owned());
+            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let verdict = r#"{"outcome":"allow","risk_level":"low","user_authorization":"high","rationale":"Requested action."}"#;
+    let mock = core_test_support::responses::mount_sse_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("assessment", verdict),
+            ev_completed("review"),
+        ]),
+    )
+    .await;
+    let call = json!({
+        "type": "function_call",
+        "namespace": "collaboration",
+        "name": name,
+        "call_id": "recorded-call",
+        "arguments": arguments,
+        "encrypted_function_args": [],
+    });
+    let result = test
+        .codex
+        .review_recorded_call(
+            &serde_json::from_value(call.clone())?,
+            RecordedReviewMode::Transcript {
+                root_evidence: None,
+            },
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+    if enabled {
+        let result = result?;
+        assert_eq!(result.call_id, "recorded-call");
+        assert_eq!(result.assessment.rationale, "Requested action.");
+        let calls = mock.single_request().inputs_of_type("function_call");
+        let [reviewed] = calls.as_slice() else {
+            panic!("expected one reviewed function call, got {calls:?}");
+        };
+        for (field, expected) in call
+            .as_object()
+            .expect("recorded call must be a JSON object")
+        {
+            assert_eq!(&reviewed[field.as_str()], expected, "{field}");
+        }
+    } else {
+        let error = result.expect_err("disabled native review must reject the call");
+        assert!(matches!(
+            error.details(),
+            CodexErrorDetails::InvalidRequest(message) if message == "unsupported tool for direct review"
+        ));
+        assert!(mock.requests().is_empty());
+    }
+    assert!(
+        recorder
+            .call_ids
+            .lock()
+            .expect("tool start recorder lock should not be poisoned")
+            .is_empty()
+    );
     Ok(())
 }

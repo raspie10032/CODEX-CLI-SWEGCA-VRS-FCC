@@ -9,6 +9,7 @@ use chrono::TimeZone;
 use codex_protocol::SanitizedGitUrl;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AgentMessageEvent;
 use codex_protocol::protocol::AskForApproval;
@@ -66,6 +67,7 @@ fn paginated_session_meta_item(thread_id: ThreadId, cwd: &Path) -> RolloutItem {
 
 fn agent_message_item(message: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
+        file_environment: None,
         moderation: None,
         message: message.to_string(),
         phase: None,
@@ -466,7 +468,11 @@ async fn load_rollout_items_preserves_legacy_guardian_assessment_lines() -> std:
     assert_eq!(loaded_thread_id, Some(thread_id));
     assert_eq!(parse_errors, 0);
     assert_eq!(items.len(), 2);
-    let RolloutItem::EventMsg(EventMsg::GuardianAssessment(assessment)) = &items[1] else {
+    let RolloutItem::EventMsg {
+        event: EventMsg::GuardianAssessment(assessment),
+        ..
+    } = &items[1]
+    else {
         panic!("expected guardian assessment rollout item");
     };
     assert_eq!(assessment.id, "guardian-1");
@@ -733,6 +739,7 @@ async fn recorder_materializes_on_flush_with_pending_items() -> std::io::Result<
     recorder
         .record_canonical_items(&[RolloutItem::EventMsg(EventMsg::AgentMessage(
             AgentMessageEvent {
+                file_environment: None,
                 moderation: None,
                 message: "buffered-event".to_string(),
                 phase: None,
@@ -801,6 +808,122 @@ async fn recorder_materializes_on_flush_with_pending_items() -> std::io::Result<
     assert_eq!(text_after_second_persist, text);
 
     recorder.shutdown().await?;
+    Ok(())
+}
+
+async fn append_rollout_image(home: &Path, path: &Path) -> std::io::Result<()> {
+    let recorder = RolloutRecorder::new(
+        &test_config(home),
+        RolloutRecorderParams::resume(path.to_path_buf())
+            .with_image_mode(RolloutImageMode::BlobReferences),
+    )
+    .await?;
+    recorder
+        .record_canonical_items(&[RolloutItem::EventMsg(EventMsg::UserMessage(
+            UserMessageEvent {
+                images: Some(vec![Arc::from("data:image/png;base64,aW1hZ2U=")]),
+                ..Default::default()
+            },
+        ))])
+        .await?;
+    recorder.flush().await?;
+    recorder.shutdown().await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn linked_session_roots_keep_images_inline() -> std::io::Result<()> {
+    for (root, target, relative_path) in [
+        (SESSIONS_SUBDIR, SESSIONS_SUBDIR, "2026/07/09/rollout.jsonl"),
+        (
+            ARCHIVED_SESSIONS_SUBDIR,
+            ARCHIVED_SESSIONS_SUBDIR,
+            "rollout.jsonl",
+        ),
+        (
+            SESSIONS_SUBDIR,
+            "shared-rollouts",
+            "2026/07/09/rollout.jsonl",
+        ),
+    ] {
+        let home = TempDir::new()?;
+        let source = TempDir::new()?;
+        let source_root = source.path().join(target);
+        let source_path = source_root.join(relative_path);
+        fs::create_dir_all(source_path.parent().expect("session directory"))?;
+        write_paginated_rollout(&source_path, ThreadId::new(), &[])?;
+        let linked_root = home.path().join(root);
+        std::os::unix::fs::symlink(&source_root, &linked_root)?;
+        let linked_path = linked_root.join(relative_path);
+        if root == target {
+            assert_eq!(
+                rollout_image_home(home.path(), &linked_path).await?,
+                rollout_image_home(source.path(), &source_path).await?
+            );
+        }
+        append_rollout_image(home.path(), &linked_path).await?;
+        assert!(fs::read_to_string(source_path)?.contains("data:image/png;base64,aW1hZ2U="));
+        assert!(!crate::image_db_path(home.path()).exists());
+        assert!(!crate::image_db_path(source.path()).exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollout_image_owner_uses_only_canonical_first_header() -> std::io::Result<()> {
+    let home = TempDir::new()?;
+    let thread_id = ThreadId::new();
+    let path = home.path().join("rollout.jsonl");
+    write_paginated_rollout(&path, thread_id, &[])?;
+    let mut copied = read_rollout_lines(&path)?.remove(0);
+    copied.item = paginated_session_meta_item(ThreadId::new(), home.path());
+    let mut file = fs::OpenOptions::new().append(true).open(&path)?;
+    writeln!(file, "{}", serde_json::to_string(&copied)?)?;
+    let owner = crate::RolloutImageOwner::new(thread_id.into(), thread_id);
+    assert_eq!(rollout_image_owner(&path).await?, owner);
+
+    #[cfg(unix)]
+    for root in [SESSIONS_SUBDIR, ARCHIVED_SESSIONS_SUBDIR] {
+        let target = TempDir::new()?;
+        let linked_root = home.path().join(root);
+        std::os::unix::fs::symlink(target.path(), &linked_root)?;
+        let linked_path = linked_root.join("rollout.jsonl");
+        fs::copy(&path, &linked_path)?;
+        let (_, owner_home) = rollout_image_home(home.path(), &linked_path).await?;
+        assert_eq!(owner_home, fs::canonicalize(home.path())?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollout_image_owner_ignores_untrusted_image_urls_before_header() -> std::io::Result<()> {
+    for image_url in [
+        "data:image/png;base64,aGVsbG8=",
+        "@codex-rollout-image:untrusted",
+    ] {
+        let home = TempDir::new().expect("temp dir");
+        let thread_id = ThreadId::new();
+        let path = home.path().join("rollout.jsonl");
+        write_paginated_rollout(&path, thread_id, &[])?;
+        let header = fs::read_to_string(&path)?;
+        let item = RolloutLine {
+            timestamp: "2026-08-12T00:00:00Z".to_string(),
+            ordinal: None,
+            item: RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
+                message: "pre-header image".to_string(),
+                images: Some(vec![Arc::from(image_url)]),
+                ..Default::default()
+            })),
+        };
+        fs::write(
+            &path,
+            format!("{}\n{header}", serde_json::to_string(&item)?),
+        )?;
+
+        let result = rollout_image_owner(&path).await;
+        let owner = crate::RolloutImageOwner::new(thread_id.into(), thread_id);
+        assert_eq!(result?, owner);
+    }
     Ok(())
 }
 
@@ -936,22 +1059,33 @@ async fn recorder_omits_ordinals_from_legacy_rollouts() -> std::io::Result<()> {
             "test_originator".to_string(),
             BaseInstructions::default(),
             Vec::new(),
-        ),
+        )
+        .with_image_mode(RolloutImageMode::BlobReferences),
     )
     .await?;
     recorder
-        .record_canonical_items(&[agent_message_item("legacy")])
+        .record_canonical_items(&[
+            agent_message_item("legacy"),
+            RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
+                images: Some(vec![Arc::from("data:image/png;base64,aW1hZ2U=")]),
+                ..Default::default()
+            })),
+        ])
         .await?;
     recorder.flush().await?;
 
-    let text = fs::read_to_string(recorder.rollout_path())?;
+    let path = recorder.rollout_path().to_path_buf();
+    recorder.shutdown().await?;
+    append_rollout_image(home.path(), &path).await?;
+    let text = fs::read_to_string(path)?;
+    assert_eq!(text.matches("data:image/png;base64,aW1hZ2U=").count(), 2);
+    assert!(!crate::image_db_path(home.path()).exists());
     let values = text
         .lines()
         .map(serde_json::from_str::<serde_json::Value>)
         .collect::<Result<Vec<_>, _>>()?;
     assert!(values.iter().all(|value| value.get("ordinal").is_none()));
-
-    recorder.shutdown().await
+    Ok(())
 }
 
 #[tokio::test]
@@ -1002,6 +1136,7 @@ async fn persist_reports_filesystem_error_and_retries_buffered_items() -> std::i
     recorder
         .record_canonical_items(&[RolloutItem::EventMsg(EventMsg::AgentMessage(
             AgentMessageEvent {
+                file_environment: None,
                 moderation: None,
                 message: "buffered-before-persist".to_string(),
                 phase: None,
@@ -1099,6 +1234,7 @@ async fn writer_state_retries_write_error_before_reporting_flush_success() -> st
     File::create(&rollout_path)?;
     let read_only_file = std::fs::OpenOptions::new().read(true).open(&rollout_path)?;
     let mut state = RolloutWriterState {
+        writer_task: Arc::default(),
         writer: Some(JsonlWriter::new(read_only_file, rollout_path.clone())),
         deferred_creation: false,
         realtime_sync_pending: false,
@@ -1114,6 +1250,7 @@ async fn writer_state_retries_write_error_before_reporting_flush_success() -> st
     let line = reservations.insert(
         &rollout_path,
         &RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
+            file_environment: None,
             moderation: None,
             message: "queued-after-writer-error".to_string(),
             phase: None,
@@ -2170,7 +2307,7 @@ async fn resumed_reservations_start_at_existing_file_size() -> std::io::Result<(
     assert_eq!(appended.ordinal, Some(2));
     assert!(matches!(
         appended.item,
-        RolloutItem::ResponseItem(_) | RolloutItem::EventMsg(_)
+        RolloutItem::ResponseItem(_) | RolloutItem::EventMsg { .. }
     ));
     Ok(())
 }
@@ -2238,7 +2375,10 @@ async fn packed_reservations_keep_concurrent_ordinals_in_byte_order() -> std::io
     let messages = lines
         .iter()
         .filter_map(|line| match &line.item {
-            RolloutItem::EventMsg(EventMsg::AgentMessage(message)) => Some(message.message.clone()),
+            RolloutItem::EventMsg {
+                event: EventMsg::AgentMessage(message),
+                ..
+            } => Some(message.message.clone()),
             _ => None,
         })
         .collect::<HashSet<_>>();

@@ -18,6 +18,15 @@ use codex_protocol::openai_models::ModelOrigin;
 use codex_protocol::openai_models::ReasoningEffort;
 
 impl Session {
+    /// Only an established baseline can be shared.
+    pub(crate) async fn active_reasoning_effort_pin(&self) -> Option<ReasoningEffortPin> {
+        let state = self.state.lock().await;
+        match &state.reasoning_effort_pin {
+            pin @ ReasoningEffortPin::Active { .. } => Some(pin.clone()),
+            ReasoningEffortPin::Unset | ReasoningEffortPin::UseFirstRequest => None,
+        }
+    }
+
     /// Establishes the selected effort in surviving history, independent of replayed settings.
     pub(crate) async fn record_reasoning_effort_override(&self, step_context: &StepContext) {
         let settings = &step_context.settings;
@@ -25,7 +34,17 @@ impl Session {
             return;
         };
         let should_skip = {
-            let state = self.state.lock().await;
+            let mut state = self.state.lock().await;
+            if matches!(
+                state.reasoning_effort_pin,
+                ReasoningEffortPin::UseFirstRequest
+            ) {
+                // Compare against the effort the first request will send, unless a trusted
+                // update in the inherited history already overrides it.
+                state
+                    .reasoning_effort_pin
+                    .pin(&settings.model_info.slug, effort.clone());
+            }
             let latest_override = state
                 .history
                 .annotated_items()

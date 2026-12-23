@@ -20,3 +20,4 @@ pub(crate) use turn::TaskKind;
 pub(crate) use turn::TurnState;
 pub(crate) use turn_token_usage::TurnTokenUsage;
 pub(crate) use vrs_live_cache::VrsCacheCut;
+pub(crate) use vrs_live_cache::VrsPublication;

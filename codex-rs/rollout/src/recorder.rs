@@ -1,5 +1,6 @@
 //! Persist Codex session rollouts (.jsonl) so sessions can be replayed or inspected later.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
@@ -90,6 +91,29 @@ pub struct RolloutRecorder {
     repaired_on_resume: bool,
 }
 
+/// How a paginated rollout records images.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutImageMode {
+    #[default]
+    Inline,
+    BlobReferences,
+}
+
+impl RolloutImageMode {
+    /// Returns whether the writer keeps image bytes in the rollout.
+    pub fn is_inline(&self) -> bool {
+        *self == Self::Inline
+    }
+}
+
+/// A live thread has already checked Git, even if the workspace had no repository.
+#[derive(Clone)]
+pub enum RolloutGitInfo {
+    CollectOnWrite,
+    Captured(Option<ProtocolGitInfo>),
+}
+
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum RolloutRecorderParams {
@@ -122,6 +146,7 @@ pub enum RolloutRecorderParams {
         history_base: Option<HistoryPosition>,
         subagent_history_start_ordinal: Option<u64>,
         initial_window_id: Option<codex_protocol::ContextWindowId>,
+        git_info: RolloutGitInfo,
     },
     Resume {
         path: PathBuf,
@@ -241,7 +266,18 @@ impl RolloutRecorderParams {
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: None,
+            git_info: RolloutGitInfo::CollectOnWrite,
         }
+    }
+
+    pub fn with_git_info(mut self, git_info: RolloutGitInfo) -> Self {
+        if let Self::Create {
+            git_info: value, ..
+        } = &mut self
+        {
+            *value = git_info;
+        }
+        self
     }
 
     /// Record the authenticated identity at thread creation, or preserve it on revert.
@@ -390,6 +426,13 @@ impl RolloutRecorderParams {
 
     pub fn resume(path: PathBuf) -> Self {
         Self::Resume { path }
+    }
+
+    /// Accepts the requested image mode. FCC publishes each line to VRS on the recording
+    /// caller, without an await for a blob commit, and the VRS assembly reads those bytes, so
+    /// images stay inline in both modes. Existing blob references are still hydrated on load.
+    pub fn with_image_mode(self, _mode: RolloutImageMode) -> Self {
+        self
     }
 }
 
@@ -909,8 +952,6 @@ impl RolloutRecorder {
         params: RolloutRecorderParams,
         writer_lock: Option<Arc<crate::WriterLockGuard>>,
     ) -> std::io::Result<Self> {
-        // Clone the cwd for the spawned task to collect git info asynchronously.
-        let cwd = config.cwd().to_path_buf();
         let (mut state, reservations, repaired_on_resume) = match params {
             create @ RolloutRecorderParams::Create { .. } => {
                 let RolloutRecorderParams::Create {
@@ -918,6 +959,7 @@ impl RolloutRecorder {
                     rollout_id_override,
                     history_mode,
                     history_base,
+                    git_info,
                     ..
                 } = &create
                 else {
@@ -925,6 +967,7 @@ impl RolloutRecorder {
                 };
                 let ordinal_state =
                     RolloutOrdinalState::for_new_rollout(*history_mode, *history_base);
+                let git_info = git_info.clone();
                 let (path, started_at) = precompute_new_rollout_path(
                     config,
                     *conversation_id,
@@ -934,7 +977,7 @@ impl RolloutRecorder {
                     create_session_meta(config, create, format_rollout_timestamp(started_at)?)?;
 
                 let reservations = Arc::new(RolloutReservations::new(ordinal_state, 0));
-                let metadata = session_meta_item(session_meta.clone(), &cwd).await;
+                let metadata = session_meta_item(session_meta.clone(), git_info).await;
                 // VI-22: libvrs classifies a path at its first insertion. Publish its file
                 // identity before inserting metadata, while retaining deferred content writes.
                 let parent = path
@@ -1077,23 +1120,26 @@ impl RolloutRecorder {
         let realtime_sync_pending = items
             .iter()
             .any(|item| item.realtime_observed_at_ms().is_some());
+        #[cfg(debug_assertions)]
+        wait_at_test_append_gate(items).await;
+        // Design §18 D-C3: a line enters VRS and the write queue together or not at all. Take the
+        // queue slot first; nothing after it yields, so a dropped caller cannot split the two.
+        let slot = self.tx.reserve().await.map_err(|e| {
+            self.writer_task
+                .terminal_failure()
+                .unwrap_or_else(|| IoError::other(format!("failed to queue rollout items: {e}")))
+        })?;
         // Publish to VRS on the recording caller, before yielding to the existing writer.
         // Clones share only atomic reservations; disk completion is not an assembly barrier.
         let lines = items
             .iter()
             .map(|item| self.reservations.insert(&self.rollout_path, item))
             .collect::<std::io::Result<Vec<_>>>()?;
-        self.tx
-            .send(RolloutCmd::AddItems {
-                items: lines,
-                realtime_sync_pending,
-            })
-            .await
-            .map_err(|e| {
-                self.writer_task.terminal_failure().unwrap_or_else(|| {
-                    IoError::other(format!("failed to queue rollout items: {e}"))
-                })
-            })
+        slot.send(RolloutCmd::AddItems {
+            items: lines,
+            realtime_sync_pending,
+        });
+        Ok(())
     }
 
     /// Materialize the rollout file and persist all buffered items.
@@ -1138,7 +1184,36 @@ impl RolloutRecorder {
         })?
     }
 
+    /// Read all caller-visible items, restoring images after the blocking scan ends.
     pub async fn load_rollout_items(
+        path: &Path,
+    ) -> std::io::Result<(Vec<RolloutItem>, Option<ThreadId>, usize)> {
+        let (mut items, thread_id, errors) = Self::load_stored_items(path).await?;
+        Self::hydrate_recorded_images(path, &mut items).await?;
+        Ok((items, thread_id, errors))
+    }
+
+    /// Restore selected records after their byte ranges have been read from this rollout.
+    pub async fn hydrate_recorded_images(
+        path: &Path,
+        items: &mut [RolloutItem],
+    ) -> std::io::Result<()> {
+        let images = crate::rollout_image_references(items);
+        if images.is_empty() {
+            return Ok(());
+        }
+        let path = path.to_path_buf();
+        let canonical = tokio::task::spawn_blocking(move || canonical_rollout_path(&path))
+            .await
+            .map_err(IoError::other)??;
+        let owner = rollout_image_owner(&canonical).await?;
+        let unavailable =
+            crate::images::restore_fields(source_home_for_path(&canonical), owner, images).await?;
+        unavailable.replace_in_rollout(items);
+        Ok(())
+    }
+
+    pub(crate) async fn load_stored_items(
         path: &Path,
     ) -> std::io::Result<(Vec<RolloutItem>, Option<ThreadId>, usize)> {
         trace!("Resuming rollout from {path:?}");
@@ -1272,6 +1347,106 @@ impl RolloutRecorder {
         }
         Ok(())
     }
+}
+
+/// Returns the image owner recorded in a rollout's canonical session header.
+///
+/// Copied fork history can contain additional session metadata, so the first physical session
+/// header identifies the session and thread that own the rollout's images.
+pub async fn rollout_image_owner(path: &Path) -> std::io::Result<crate::RolloutImageOwner> {
+    let session_meta = crate::read_session_meta_line(path).await?.meta;
+    Ok(crate::RolloutImageOwner::new(
+        session_meta.session_id,
+        session_meta.id,
+    ))
+}
+
+/// Resolves a rollout path and the Codex home that holds its image database.
+///
+/// Rollouts must live under the configured home's session roots or under another home's canonical
+/// dated session/archive roots. Arbitrary local and external paths cannot establish image ownership.
+pub async fn rollout_image_home(
+    codex_home: &Path,
+    rollout_path: &Path,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    let home = codex_home.to_path_buf();
+    let path = rollout_path.to_path_buf();
+    tokio::task::spawn_blocking(move || rollout_image_home_blocking(&home, &path))
+        .await
+        .map_err(IoError::other)?
+}
+
+fn source_home_for_path(canonical_path: &Path) -> Option<&Path> {
+    let mut directory = canonical_path.parent()?;
+    if directory.ends_with(ARCHIVED_SESSIONS_SUBDIR) {
+        return directory.parent();
+    }
+    // Only sessions/YYYY/MM/DD identifies a home outside the configured roots.
+    for width in [2, 2, 4] {
+        let name = directory.file_name()?.as_encoded_bytes();
+        if name.len() != width || !name.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        directory = directory.parent()?;
+    }
+    if !directory.ends_with(SESSIONS_SUBDIR) {
+        return None;
+    }
+    directory.parent()
+}
+
+fn canonical_rollout_path(path: &Path) -> std::io::Result<PathBuf> {
+    // Only canonical rollout names identify interchangeable plain and compressed files.
+    if crate::rollout_id_from_path(path).is_none() {
+        if !fs::metadata(path)?.is_file() {
+            return Err(IoError::from(std::io::ErrorKind::NotFound));
+        }
+        return fs::canonicalize(path);
+    }
+    let resolve = || {
+        let (physical, _) = compression::existing_rollout_with_metadata_sync(path)
+            .ok_or_else(|| IoError::from(std::io::ErrorKind::NotFound))?;
+        fs::canonicalize(physical)
+    };
+    // Compression can replace the selected sibling between metadata and canonicalization.
+    match resolve() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => resolve(),
+        result => result,
+    }
+}
+
+fn rollout_image_home_blocking(
+    codex_home: &Path,
+    rollout_path: &Path,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    let canonical_path = canonical_rollout_path(rollout_path)?;
+    let canonical_home = std::fs::canonicalize(codex_home)?;
+    let source_home = source_home_for_path(&canonical_path).map(Path::to_path_buf);
+    for root in [SESSIONS_SUBDIR, ARCHIVED_SESSIONS_SUBDIR] {
+        match std::fs::canonicalize(canonical_home.join(root)) {
+            Ok(root) if canonical_path.starts_with(&root) => {
+                // A configured root may link to another home's sessions. Both homes must
+                // resolve that rollout to the same database. Other symlink targets still
+                // use the configured home because they have no physical session layout.
+                let home = source_home
+                    .filter(|home| root.parent() == Some(home.as_path()))
+                    .unwrap_or(canonical_home);
+                return Ok((canonical_path, home));
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+
+    let source_home = source_home
+        .filter(|_| !canonical_path.starts_with(&canonical_home))
+        .ok_or_else(|| {
+            IoError::new(
+                std::io::ErrorKind::InvalidData,
+                "rollout is outside a recognized session directory",
+            )
+        })?;
+    Ok((canonical_path, source_home))
 }
 
 pub(crate) fn reject_unknown_thread_history_mode(value: &Value) -> std::io::Result<()> {
@@ -1973,15 +2148,21 @@ async fn rollout_writer(
     Ok(())
 }
 
-async fn session_meta_item(session_meta: SessionMeta, cwd: &Path) -> RolloutItem {
-    let git_info = if get_git_repo_root(cwd).is_some() {
-        collect_git_info(cwd).await.map(|info| ProtocolGitInfo {
-            commit_hash: info.commit_hash,
-            branch: info.branch,
-            repository_url: info.repository_url,
-        })
-    } else {
-        None
+/// Capture the Git fields shared by thread metadata and the initial rollout header.
+pub async fn collect_session_git_info(cwd: &Path) -> Option<ProtocolGitInfo> {
+    get_git_repo_root(cwd)?;
+    let info = collect_git_info(cwd).await?;
+    Some(ProtocolGitInfo {
+        commit_hash: info.commit_hash,
+        branch: info.branch,
+        repository_url: info.repository_url,
+    })
+}
+
+async fn session_meta_item(session_meta: SessionMeta, git_info: RolloutGitInfo) -> RolloutItem {
+    let git_info = match git_info {
+        RolloutGitInfo::Captured(git) => git,
+        RolloutGitInfo::CollectOnWrite => collect_session_git_info(&session_meta.cwd).await,
     };
     let session_meta_line = SessionMetaLine {
         meta: session_meta,
@@ -2029,6 +2210,7 @@ fn create_session_meta(
         history_base,
         subagent_history_start_ordinal,
         initial_window_id,
+        git_info: _,
     } = params
     else {
         return Err(IoError::other("a resumed rollout has no new metadata line"));
@@ -2089,10 +2271,15 @@ impl VirtualRollout {
         path: PathBuf,
     ) -> std::io::Result<Self> {
         // Lines carry ordinals whatever the history mode: the store places only ordered lines.
-        let first_ordinal = match &params {
-            RolloutRecorderParams::Create { history_base, .. } => {
-                history_base.map_or(0, |base| base.end_ordinal_exclusive)
-            }
+        let (first_ordinal, git_info) = match &params {
+            RolloutRecorderParams::Create {
+                history_base,
+                git_info,
+                ..
+            } => (
+                history_base.map_or(0, |base| base.end_ordinal_exclusive),
+                git_info.clone(),
+            ),
             RolloutRecorderParams::Resume { .. } => {
                 return Err(IoError::other(
                     "a virtual rollout starts from a create request",
@@ -2105,7 +2292,7 @@ impl VirtualRollout {
             format_rollout_timestamp(OffsetDateTime::now_utc())?,
         )?;
         let rollout = Self::starting_at(path, first_ordinal);
-        let metadata = session_meta_item(session_meta, config.cwd()).await;
+        let metadata = session_meta_item(session_meta, git_info).await;
         rollout.insert(&metadata)?;
         Ok(rollout)
     }
@@ -2296,6 +2483,7 @@ impl RolloutReservations {
                 "rollout reservation ordinal or byte offset overflow",
             ));
         }
+        let mut item = Cow::Borrowed(item);
         let mut previous = self.next.load(Ordering::Relaxed);
         loop {
             let ordinal = previous >> RESERVATION_OFFSET_BITS;
@@ -2305,9 +2493,18 @@ impl RolloutReservations {
                 .filter(|next| *next <= RESERVATION_ORDINAL_MAX)
                 .ok_or_else(|| IoError::other("rollout reservation ordinal overflow"))?;
             // D10: legacy and paginated rollout lines both carry the ordinal reserved here.
-            let bytes: Arc<[u8]> = encode_rollout_line(item, Some(ordinal))?
-                .into_bytes()
-                .into();
+            let line = encode_rollout_item_line(&item, Some(ordinal))?;
+            // Private projection tokens cannot authorize lookups in caller-supplied history.
+            // Only a line that carries the token prefix pays for a sanitized copy.
+            if matches!(item, Cow::Borrowed(_))
+                && line.contains(crate::images::IMAGE_REFERENCE_PREFIX)
+            {
+                crate::images::envelope::discard_untrusted_references(std::slice::from_mut(
+                    item.to_mut(),
+                ));
+                continue;
+            }
+            let bytes: Arc<[u8]> = line.into_bytes().into();
             let end = offset
                 .checked_add(bytes.len() as u64)
                 .filter(|end| *end <= RESERVATION_OFFSET_MAX)
@@ -2345,7 +2542,7 @@ struct RolloutLineRef<'a> {
 }
 
 /// Encodes one rollout item as a JSONL line (timestamped, newline-terminated).
-pub fn encode_rollout_line(
+pub fn encode_rollout_item_line(
     rollout_item: &RolloutItem,
     ordinal: Option<u64>,
 ) -> std::io::Result<String> {
@@ -2485,7 +2682,7 @@ async fn resume_candidate_matches_cwd(
         return true;
     }
 
-    if let Ok((items, _, _)) = RolloutRecorder::load_rollout_items(rollout_path).await
+    if let Ok((items, _, _)) = RolloutRecorder::load_stored_items(rollout_path).await
         && let Some(latest_turn_context_cwd) = items.iter().rev().find_map(|item| match item {
             RolloutItem::TurnContext(turn_context) => Some(&turn_context.cwd),
             RolloutItem::DynamicToolsUpdated { .. }
@@ -2537,6 +2734,25 @@ async fn select_resume_path_from_db_page(
 
 fn cwd_matches(session_cwd: &Path, cwd: &Path) -> bool {
     path_utils::paths_match_after_normalization(session_cwd, cwd)
+}
+
+/// Deterministic cancellation test (design §18 T3), debug builds only. An append whose items
+/// contain `GATE-MARK` reports `entered` and stops until `open` exists in the gate directory.
+#[cfg(debug_assertions)]
+async fn wait_at_test_append_gate(items: &[RolloutItem]) {
+    let Some(gate) = std::env::var_os("CODEX_FCC_TEST_APPEND_GATE").map(PathBuf::from) else {
+        return;
+    };
+    let marked = items
+        .iter()
+        .any(|item| serde_json::to_string(item).is_ok_and(|line| line.contains("GATE-MARK")));
+    if !marked {
+        return;
+    }
+    let _ = std::fs::write(gate.join("entered"), b"");
+    while !gate.join("open").exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }
 
 #[cfg(test)]

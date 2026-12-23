@@ -24,7 +24,10 @@ fn skips_leading_reservations_without_removing_nuls_inside_json() {
         .expect("keep warning");
     assert!(matches!(
         parsed.item,
-        RolloutItem::EventMsg(EventMsg::Warning(_))
+        RolloutItem::EventMsg {
+            event: EventMsg::Warning(_),
+            ..
+        }
     ));
     assert!(
         parse_legacy_rollout_line(&[0; 128])

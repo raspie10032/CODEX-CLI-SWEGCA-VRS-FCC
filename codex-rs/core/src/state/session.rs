@@ -39,10 +39,11 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 /// Runtime request effort, inherited from a parent or established by prewarm or sampling.
-/// Successful compaction allows a fresh baseline without an override.
 #[derive(Clone)]
 pub(crate) enum ReasoningEffortPin {
     Unset,
+    /// New threads and agent forks can use the first request as their baseline.
+    UseFirstRequest,
     Active {
         model: String,
         effort: ReasoningEffort,
@@ -56,7 +57,7 @@ impl ReasoningEffortPin {
                 model: pinned_model,
                 effort,
             } if pinned_model == model => Some(effort.clone()),
-            Self::Unset | Self::Active { .. } => None,
+            Self::Unset | Self::UseFirstRequest | Self::Active { .. } => None,
         }
     }
 
@@ -92,6 +93,7 @@ pub(crate) struct SessionState {
     /// A missing VRS insertion invalidates subsequent input until the session is reopened.
     pub(crate) vrs_recording_error: Option<String>,
     vrs_live_cache: VrsLiveCache,
+    pub(crate) pending_reports: Arc<crate::turn_metadata::PendingReports>,
     /// Durable injected mail awaiting an ordinary mailbox wake; never re-enqueued as input.
     pub(crate) pending_recorded_mail_sequence: u64,
     /// Newly recorded files awaiting best-effort lookup after the input batch is durable.
@@ -117,8 +119,6 @@ pub(crate) struct SessionState {
     pub(crate) last_sampling_cot_removed: Option<bool>,
     /// Original request effort for the current model while configuration updates remain active.
     pub(crate) reasoning_effort_pin: ReasoningEffortPin,
-    /// Set under the state lock before shutdown takes the last warmup handle.
-    pub(crate) shutting_down: bool,
     /// Background model warmup scheduled at startup or while resuming an idle thread.
     pub(crate) startup_prewarm: Option<SessionStartupPrewarmHandle>,
     /// Retained after completion so later turns do not repeat speculative captures.
@@ -160,6 +160,7 @@ impl SessionState {
             vrs_live_cache: VrsLiveCache::default(),
             pending_audio_duration_ids: BTreeSet::new(),
             pending_recorded_mail_sequence: 0,
+            pending_reports: Default::default(),
             history_reset: CancellationToken::new(),
             latest_rate_limits: None,
             latest_token_usage_record: None,
@@ -171,7 +172,6 @@ impl SessionState {
             restored_turn_routing: None,
             auto_compact_window: AutoCompactWindow::new_with_ids(auto_compact_window_ids),
             reasoning_effort_pin: ReasoningEffortPin::Unset,
-            shutting_down: false,
             startup_prewarm: None,
             shell_snapshot_prewarm: None,
             current_time_reminder: CurrentTimeReminderState::default(),
@@ -279,6 +279,7 @@ impl SessionState {
     ) {
         self.vrs_live_cache.reset();
         self.last_sampling_cot_removed = None;
+        Arc::make_mut(&mut self.pending_reports).retain(&items);
         self.turn_attribution = None;
         self.restored_turn_routing = None;
         self.pending_recorded_mail_sequence = 0;

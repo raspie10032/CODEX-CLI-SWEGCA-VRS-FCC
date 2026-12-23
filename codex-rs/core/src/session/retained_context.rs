@@ -21,6 +21,7 @@ use codex_history::RolloutItem;
 use codex_history::VerifiedAnswer;
 use codex_history::VerifiedQuestionAnswer;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::request_user_input::RequestUserInputEvent;
 use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_thread_store::PersistContext;
@@ -37,6 +38,7 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use super::Session;
 use super::TurnContext;
 use super::thread_settings;
+use crate::state::VrsPublication;
 
 pub(crate) struct PendingUserInput {
     pub(super) tx_response: oneshot::Sender<AcceptedUserInputResponse>,
@@ -113,6 +115,21 @@ impl Default for CodeModeMessageTasks {
             tasks: Mutex::default(),
             pending_persistence: Mutex::default(),
             communication_boundary: Arc::new(Semaphore::new(1)),
+        }
+    }
+}
+
+/// An append the session finishes whether or not its caller waits for it.
+pub(super) enum HistoryAppend {
+    Done(bool),
+    Running(JoinHandle<bool>),
+}
+
+impl HistoryAppend {
+    pub(super) async fn finished(self) -> bool {
+        match self {
+            Self::Done(stored) => stored,
+            Self::Running(append) => append.await.unwrap_or(false),
         }
     }
 }
@@ -301,6 +318,50 @@ impl Session {
             .now_or_never()
             .is_none()
             .then(|| tokio::spawn(append))
+    }
+
+    /// Design §18 D-C1: once an item is in live history, the session owns storing it. The
+    /// outcome is published or failed; cancelling the caller is not an outcome.
+    ///
+    /// Call without yielding after the history write. The append starts in caller order and
+    /// finishes even if the caller, such as an interrupted turn, is dropped.
+    pub(super) fn start_history_append(
+        &self,
+        items: Vec<RolloutItem>,
+        history_mode: ThreadHistoryMode,
+        token: Option<TaskTrackerToken>,
+        settings: Option<OwnedSemaphorePermit>,
+        publication: Option<VrsPublication>,
+    ) -> HistoryAppend {
+        let live_thread = self.live_thread().cloned();
+        let ephemeral = self.ephemeral_vrs.clone();
+        let runtime = self.services.local_agent_runtime.clone();
+        let thread_id = self.thread_id;
+        let mut append = Box::pin(async move {
+            let _token = token;
+            let _settings = settings;
+            let stored = Self::store_rollout_items(
+                live_thread.as_ref(),
+                ephemeral.as_deref(),
+                &runtime,
+                thread_id,
+                history_mode,
+                &items,
+            )
+            .await;
+            if let Err(error) = &stored {
+                tracing::error!("failed to record history items: {error}");
+            }
+            if let Some(publication) = publication {
+                publication.finish(stored.is_ok());
+            }
+            stored.is_ok()
+        });
+        // Reserve the writer's queue position even if this poll exhausted its Tokio budget.
+        match tokio::task::unconstrained(append.as_mut()).now_or_never() {
+            Some(stored) => HistoryAppend::Done(stored),
+            None => HistoryAppend::Running(tokio::spawn(append)),
+        }
     }
 
     pub(crate) fn track_code_mode_message(&self) -> Option<TaskTrackerToken> {

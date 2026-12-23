@@ -1,14 +1,18 @@
 //! Exercises reviewer history safety at cancellation and budget boundaries.
 
 use super::*;
+use codex_features::Feature;
 use codex_guardian_context::ContextBudgeting;
 use codex_guardian_context::ContextPresentation;
 use codex_guardian_context::ContextProfile;
+use codex_guardian_context::GuardianToolDescriptions;
 use codex_guardian_context::PlannedAction;
 use codex_guardian_context::PlannedActionKind;
 use codex_guardian_context::TruncationObservation;
 use codex_otel::MetricsClient;
 use codex_otel::MetricsConfig;
+use codex_protocol::error::CodexErrorDetails;
+use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::TurnAbortReason;
 use opentelemetry_sdk::metrics::InMemoryMetricExporter;
@@ -70,6 +74,7 @@ async fn finalization_exports_loss_totals_only_for_accepted_input(window: i64) {
         .services
         .thread_extension_data
         .insert(PendingReviewContext {
+            optional: Default::default(),
             context,
             elastic: None,
         });
@@ -154,6 +159,7 @@ async fn finalization_exports_loss_totals_only_for_accepted_input(window: i64) {
 
 fn required_context(text: String) -> ComposedContext {
     let action = PlannedAction {
+        arguments_truncated: false,
         tool_descriptions: None,
         kind: PlannedActionKind::Command { json: text },
         reason: None,
@@ -205,6 +211,7 @@ async fn cancelled_startup_does_not_record_unselected_review_evidence() {
         .services
         .thread_extension_data
         .insert(PendingReviewContext {
+            optional: Default::default(),
             context,
             elastic: None,
         });
@@ -212,6 +219,7 @@ async fn cancelled_startup_does_not_record_unselected_review_evidence() {
         .set_session_startup_prewarm(
             crate::session::startup_prewarm::SessionStartupPrewarmHandle::new(
                 tokio::spawn(std::future::pending()),
+                /*warmup_claimed*/ Arc::default(),
                 std::time::Instant::now(),
                 crate::client::WEBSOCKET_CONNECT_TIMEOUT,
             ),
@@ -265,6 +273,7 @@ async fn feasibility_rejects_required_evidence_inside_the_reserved_margin() {
         .services
         .thread_extension_data
         .insert(PendingReviewContext {
+            optional: Default::default(),
             context,
             elastic: None,
         });
@@ -297,6 +306,7 @@ async fn finalization_overflow_marks_the_reviewer_exhausted() {
         .services
         .thread_extension_data
         .insert(PendingReviewContext {
+            optional: Default::default(),
             context,
             elastic: None,
         });
@@ -312,5 +322,82 @@ async fn finalization_overflow_marks_the_reviewer_exhausted() {
             .thread_extension_data
             .get::<super::super::request_budget::ExhaustedReviewBudget>()
             .is_some()
+    );
+}
+
+fn optional_evidence(text: String) -> ResponseItem {
+    ResponseItem::FunctionCallOutput {
+        id: None,
+        call_id: None,
+        name: Some("evidence".into()),
+        namespace: Some("guardian".into()),
+        output: FunctionCallOutputPayload::from_text(text),
+        internal_chat_message_metadata_passthrough: None,
+    }
+}
+
+#[test]
+fn omitted_inputs_only_require_room_for_the_notice() {
+    let context = required_context("release".into());
+    let item = optional_evidence("x".repeat(1024));
+    let notice = ContextualUserFragment::into(GuardianBudgetOmission);
+    let available = 2 * review_input_tokens(&item) + review_input_tokens(&notice);
+    let inputs = OptionalReviewInputs {
+        items: vec![item.clone(), item],
+        has_more: true,
+    };
+    assert_eq!(
+        inputs
+            .select(available, HistoryTruncation::Preserve, &context)
+            .unwrap(),
+        (2, Some(notice.clone()))
+    );
+    assert!(matches!(
+        inputs.select(available - 1, HistoryTruncation::Preserve, &context),
+        Err(error) if matches!(error.details(), CodexErrorDetails::ContextWindowExceeded)
+    ));
+    assert_eq!(
+        inputs
+            .select(available - 1, HistoryTruncation::Allow, &context)
+            .unwrap(),
+        (1, Some(notice))
+    );
+}
+
+#[test]
+fn deferred_inbox_reuses_the_actions_omission_notice() {
+    let context = ComposedContext::for_pending_action(
+        PlannedAction {
+            kind: PlannedActionKind::Command {
+                json: "release".into(),
+            },
+            tool_descriptions: GuardianToolDescriptions::new(
+                Some(&"x".repeat(4_000)),
+                /*connector*/ None,
+            ),
+            reason: None,
+            arguments_truncated: false,
+        },
+        /*permissions*/ None,
+        ContextBudgeting::Fixed,
+        /*frame_native_agent_actions*/ false,
+    )
+    .unwrap();
+    let budget = RequestBudget {
+        max_input_tokens: context.estimated_tokens() - 1,
+        existing_context_tokens: 0,
+    };
+    let context = PreparedReviewContext::Fixed(context)
+        .enforce_budget(budget, HistoryTruncation::Allow)
+        .unwrap();
+    let inputs = OptionalReviewInputs {
+        items: vec![optional_evidence("deferred".into())],
+        has_more: false,
+    };
+    assert_eq!(
+        inputs
+            .select(/*available*/ 0, HistoryTruncation::Allow, &context)
+            .unwrap(),
+        (0, None)
     );
 }
