@@ -11,25 +11,25 @@ Every place that builds model input calls that same assembly. That includes the 
 
 ## Where things stand
 
-- **Base:** `rust-v0.171.0-alpha.13.2` (`ad9d659`), the Codex version bundled with ChatGPT desktop app 26.1120. The first VRS build was on `rust-v0.162.0-alpha.2` (`74e804dee`, tagged `vrs-base`) and was merged forward through `rust-v0.162.0-alpha.17.2` (v1.1.0 to v1.1.2), `rust-v0.164.0-alpha.11.1` (v1.1.3), `rust-v0.167.0-alpha.3.2` (v1.1.4 and v1.1.5) and `rust-v0.169.0-alpha.11.1` (v1.1.6).
+- **Base:** `rust-v0.180.0-alpha.5.1` (`60f8337`), the Codex version bundled with ChatGPT desktop app 26.1218. The first VRS build was on `rust-v0.162.0-alpha.2` (`74e804dee`, tagged `vrs-base`) and was merged forward through `rust-v0.162.0-alpha.17.2` (v1.1.0 to v1.1.2), `rust-v0.164.0-alpha.11.1` (v1.1.3), `rust-v0.167.0-alpha.3.2` (v1.1.4 and v1.1.5), `rust-v0.169.0-alpha.11.1` (v1.1.6), `rust-v0.171.0-alpha.13.2` (v1.1.7), `rust-v0.177.0-alpha.2.1` (v1.1.8) and `rust-v0.177.3` (v1.1.9).
 - **Incremental tools:** upstream's experimental `incremental_tools` feature, and the Code Mode `incremental_exec` switch added in 0.169, record instructions and tool definitions into the history. This fork rebuilds that prefix on every request instead, so both are accepted but ignored.
 - **Branch:** `main`, with libvrs round 7 (`vrs-lib7/`). The work was done on a branch named `vrs-int`, which the design records still mention.
-- **Release:** [`fcc-v1.1.7`](https://github.com/raspie10032/CODEX-CLI-SWEGCA-VRS-FCC/releases/tag/fcc-v1.1.7) has a prebuilt, stripped `codex` and `codex-code-mode-host` for x86_64 Linux, on the 0.171 base.
+- **Release:** [`fcc-v1.1.10`](https://github.com/raspie10032/CODEX-CLI-SWEGCA-VRS-FCC/releases/tag/fcc-v1.1.10) has a prebuilt, stripped `codex` and `codex-code-mode-host` for x86_64 Linux, on the 0.180 base.
 - **macOS preview:** [`fcc-v1.1.2-macos.1`](https://github.com/raspie10032/CODEX-CLI-SWEGCA-VRS-FCC/releases/tag/fcc-v1.1.2-macos.1) is a prerelease for Apple Silicon (macOS 14.4 or newer). See [macOS (preview)](#macos-preview) below.
-- **In daily use:** this fork has been the Codex binary of the maintainer's ChatGPT desktop app on Linux since 2026-10-13. It ran on the alpha.2 base with app 26.1002 until 2026-10-15, on alpha.17.2 with app 26.1007 until 2026-10-27, on 0.164.0-alpha.11.1 with app 26.1021 until 2026-11-11, on 0.167.0-alpha.3.2 with app 26.1103 until 2026-11-18, on 0.169.0-alpha.11.1 with app 26.1111 until 2026-11-25, and since then on this base with app 26.1120.
+- **In daily use:** this fork has been the Codex binary of the maintainer's ChatGPT desktop app on Linux since 2026-10-13. It ran on the alpha.2 base with app 26.1002 until 2026-10-15, on alpha.17.2 with app 26.1007 until 2026-10-27, on 0.164.0-alpha.11.1 with app 26.1021 until 2026-11-11, on 0.167.0-alpha.3.2 with app 26.1103 until 2026-11-18, on 0.169.0-alpha.11.1 with app 26.1111 until 2026-11-25, on 0.171.0-alpha.13.2 with app 26.1120 until 2026-12-11, on 0.177 with app 26.1209 until 2026-12-23, and since then on this base with app 26.1218.
 - **Gates:** the application smoke gates (S1-S5) pass, with no failed receipts and no compaction events.
 - **CI:** [`fcc-ci`](.github/workflows/fcc-ci.yml) builds and tests on x86_64 Linux with the prebuilt libvrs, then runs one mock-provider turn that must be assembled by VRS. Upstream's Bazel and multi-platform workflows are turned off in this repository: they need OpenAI's own runners and a toolchain the prebuilt library is not built for.
 - **Real use (alpha.2 base):** this branch was measured across 5 threads with 2,577 model requests after it replaced the app's Codex. The long-run figures below are being measured again on the new base.
   - Result: zero compaction, zero errors or aborts, and every request assembled.
   - Two threads cleared the long-run bar (2 hours or 300 requests): 1,019 requests over 37 hours, and 961 requests.
   - The largest request was 127,480 tokens, 49% of the window.
-- **Open defects:** no blocking defects are open. Smaller items are listed in the design document.
+- **Open defects:** the main open item is that the working set of a very long single turn keeps growing (see [Known limitations](#known-limitations)). Smaller items are listed in the design document.
 
 ## Build
 
 Building from this branch is Linux only (on other systems the store refuses to open). For a Mac, see [macOS (preview)](#macos-preview).
 
-To skip building, download the binaries from the [`fcc-v1.1.7` release](https://github.com/raspie10032/CODEX-CLI-SWEGCA-VRS-FCC/releases/tag/fcc-v1.1.7). They were built on Ubuntu 24.04 (glibc 2.39) and run there and on newer distributions.
+To skip building, download the binaries from the [`fcc-v1.1.10` release](https://github.com/raspie10032/CODEX-CLI-SWEGCA-VRS-FCC/releases/tag/fcc-v1.1.10). They were built on Ubuntu 24.04 (glibc 2.39) and run there and on newer distributions.
 
 The library is already here: [`vrs-lib7/prebuilt/x86_64-linux-gnu/libvrs.a`](vrs-lib7/prebuilt/x86_64-linux-gnu/) is the exact libvrs round 7 used by the deployed build, with the SWEGCA C++ core compiled in. The Rust build links it by default, so this is all you need:
 
@@ -60,7 +60,7 @@ A few notes:
 
 - The store lives next to your sessions: rollouts in `$CODEX_HOME/sessions`, the index in `$CODEX_HOME/vrs/idx`. It is opened once at startup and restored in the background, usually in about half a second. A request that arrives while the store is still restoring waits for it instead of failing.
 - The input budget follows the model's context window. For the desktop app's model that is 258,400 tokens. In everyday use the assembled requests usually stay under about 150k, so there is plenty of headroom. (That 150k figure is the maintainer's observation, not a benchmark.)
-- Every past user message is **required input**. If those alone no longer fit the window, assembly reports that the required input is over budget, and the turn stops with an error instead of quietly dropping your words.
+- Every past user message is **required input**. The input budget only limits how much optional input is added. If the required input alone is estimated to be over the budget, it is still sent whole, and the server decides whether it fits. If the server refuses it, the turn stops with an error instead of quietly dropping your words.
 - **Instructions:** the base instructions in the model catalog (the bundled one and the one the server sends) tell the model that a long conversation gets compacted into a summary. Here that never happens, so those sentences are dropped before a request goes out, including for threads saved before this change. The rest of the instructions is sent unchanged, and instructions you supply yourself (`model_instructions_file`) are never edited.
 
 ## Known limitations
